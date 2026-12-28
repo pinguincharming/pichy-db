@@ -155,6 +155,8 @@ type Case = {
   start: () => Promise<{ url: string; stop: () => Promise<void> }>
   open: (url: string, readOnly: boolean) => Promise<Driver>
   object: string
+  /** What a grid edit names, when it is not the same as object. */
+  editObject?: string
   group: string
   /** A query that would return a huge number of rows, and what it needs set up first. */
   huge: string
@@ -236,6 +238,7 @@ const cases: Case[] = [
     },
     open: openSQLServer,
     object: '[dbo].[slimdb_items]',
+    editObject: '[master].[dbo].[slimdb_items]',
     group: 'dbo',
     huge: 'select a.* from sys.all_columns a cross join sys.all_columns b cross join sys.all_columns c',
     sessionState: 'create table #tmp_x (a int); insert into #tmp_x values (1); select a from #tmp_x',
@@ -315,7 +318,7 @@ for (const c of cases) {
       expect(r.columns[0]?.type).toMatch(/^int/)
       expect(r.rows[0]?.[3]).toBe("it's")
       expect(r.rows[1]?.[2]).toBeNull()
-      expect(r.edit).toMatchObject({ object: c.object, key: ['id'] })
+      expect(r.edit).toMatchObject({ object: c.editObject ?? c.object, key: ['id'] })
       expect((await first('select * from slimdb_v')).edit).toBeUndefined()
       const count = await first('select count(*) from slimdb_items')
       expect(count.edit).toBeUndefined()
@@ -470,6 +473,55 @@ for (const c of cases) {
     })
   })
 }
+
+describe.skipIf(process.env.SKIP_SQLSERVER === '1')('sqlserver only', () => {
+  let container: StartedMSSQLServerContainer
+  let d: Driver
+  const url = (db: string) =>
+    `sqlserver://${container.getUsername()}:${encodeURIComponent(container.getPassword())}@${container.getHost()}:${container.getPort()}?database=${db}`
+
+  async function must(q: string, db = d, limit = 0): Promise<Result[]> {
+    const res = await db.query('', q, limit)
+    for (const r of res) if (r.error) throw new Error(`${r.statement}: ${r.error}`)
+    return res
+  }
+
+  beforeAll(async () => {
+    container = await new MSSQLServerContainer('mcr.microsoft.com/mssql/server:2022-latest').acceptLicense().start()
+    const master = await openSQLServer(url('master'), false)
+    await must('create database prod; create database staging', master)
+    await master.close()
+    d = await openSQLServer(url('prod'), false)
+  }, 300_000)
+
+  afterAll(async () => {
+    await d?.close()
+    await container?.stop()
+  }, 60_000)
+
+  it('edits the database the rows came from', async () => {
+    for (const db of ['prod', 'staging']) {
+      await must(`use ${db}; create table users (id int primary key, name varchar(50) default 'x');
+        insert into users values (1, '${db}'), (2, '${db}')`)
+    }
+    const all = 'select name from prod.dbo.users where id = 1 union all select name from staging.dbo.users where id = 1'
+    for (const script of ['use staging; select * from users', 'select * from staging.dbo.users']) {
+      const r = (await must(script)).at(-1)
+      expect(r?.edit).toEqual({ object: '[staging].[dbo].[users]', key: ['id'], columns: ['id', 'name'] })
+      await d.apply?.('', {
+        object: r?.edit?.object ?? '',
+        ops: [{ op: 'update', key: { id: '1' }, values: { name: script } }],
+      })
+      expect((await must(all))[0]?.rows).toEqual([['prod'], [script]])
+    }
+    const cols = (await d.describe('', 'staging.dbo.users'))[0]
+    expect(cols?.rows.map((r) => [r[0], r[1], r[3], r[4]])).toEqual([
+      ['id', 'int', null, 'true'],
+      ['name', 'varchar(50)', "('x')", 'false'],
+    ])
+    await expect(d.describe('', 'other.staging.dbo.users')).rejects.toThrow('on another server')
+  })
+})
 
 describe('sqlite opening', () => {
   it('needs an existing file', async () => {

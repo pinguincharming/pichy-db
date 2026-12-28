@@ -168,6 +168,25 @@ function queryer(parent: Parent): Queryer {
   }
 }
 
+/**
+ * Runs catalog queries inside database db, whatever database the session is in.
+ * sys views and functions such as object_id() read the database sp_executesql is called from.
+ */
+function inDatabase(q: Queryer, db: string): Queryer {
+  return {
+    all: (query, args = []) => {
+      const names = args.map((_, i) => `@p${i + 1}`)
+      const params = names.length
+        ? `, N'${names.map((n) => `${n} nvarchar(max)`).join(', ')}', ${names.join(', ')}`
+        : ''
+      return q.all(
+        `exec ${dialects.sqlserver.quote(db)}.sys.sp_executesql N'${query.replaceAll("'", "''")}'${params}`,
+        args,
+      )
+    },
+  }
+}
+
 const sum = (ns: number[] | undefined) => (ns ?? []).reduce((a, b) => a + b, 0)
 
 /** A tedious connection, as far as this file uses it. */
@@ -312,12 +331,19 @@ class SQLServerEngine implements SqlEngine {
     return groupTree(out, 'schema')
   }
 
-  /** Lets SQL Server itself parse the name with OBJECT_ID, so every form it accepts (dbo.t, [dbo].[t], t) works. */
-  async resolve(q: Queryer, ref: string): Promise<TableRef> {
-    splitQualified(ref)
+  /**
+   * Lets SQL Server itself parse the name with OBJECT_ID, so every form it accepts (db.dbo.t, dbo.t, [dbo].[t], t)
+   * works. The reference names the database: a grid edit runs on another connection, which is in the default
+   * database again, not in the one the user picked with USE.
+   */
+  async resolve(session: Queryer, ref: string): Promise<TableRef> {
+    const parts = splitQualified(ref)
+    if (parts.length > 3) throw new Error(`table ${ref} is on another server`)
+    const db = parts.length === 3 ? parts[0] : (await queryStrings(session, 'select db_name()'))[0]
+    const q = inDatabase(session, db ?? '')
     const { rows } = await q.all(
       `select schema_name(o.schema_id), o.name, rtrim(o.type),
-        quotename(schema_name(o.schema_id)) + '.' + quotename(o.name)
+        quotename(db_name()) + '.' + quotename(schema_name(o.schema_id)) + '.' + quotename(o.name)
       from sys.objects o where o.object_id = object_id(@p1) and o.type in ('U', 'V')`,
       [ref],
     )
@@ -343,7 +369,8 @@ class SQLServerEngine implements SqlEngine {
     }
   }
 
-  async describe(q: Queryer, t: TableRef): Promise<Result[]> {
+  async describe(session: Queryer, t: TableRef): Promise<Result[]> {
+    const q = inDatabase(session, splitQualified(t.object)[0] ?? '')
     const sections: [string, string][] = [
       [
         'Columns',
