@@ -8,23 +8,25 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { describe, expect, it } from 'vitest'
 import { createApp, isLoopbackHost, tokenHeader } from '../src/app.ts'
+import { Codes } from '../src/codes.ts'
 import { compact, createMcpServer } from '../src/mcp.ts'
 
 function setup() {
   const store = new Store(mkdtempSync(join(tmpdir(), 'altivola-db-')))
   const webDir = mkdtempSync(join(tmpdir(), 'altivola-db-web-'))
-  writeFileSync(join(webDir, 'index.html'), '<meta name="pichy-db-token" content="%PICHY_DB_TOKEN%">')
+  writeFileSync(join(webDir, 'index.html'), '<title>Pichy DB</title>')
   mkdirSync(join(webDir, 'assets'))
   writeFileSync(join(webDir, 'assets', 'app.js'), 'console.log(1)')
   const dbs = new Manager()
-  const app = createApp({ store, dbs, jobs: new Jobs(dbs), token: 'secret', webDir, reportError: () => {} })
+  const signIn = new Codes()
+  const app = createApp({ store, dbs, jobs: new Jobs(dbs), token: 'secret', signIn, webDir, reportError: () => {} })
   const call = (path: string, init: RequestInit & { host?: string; token?: string | null } = {}) => {
     const headers = new Headers(init.headers)
     headers.set('host', init.host ?? 'localhost:7789')
     if (init.token !== null) headers.set(tokenHeader, init.token ?? 'secret')
     return app.request(`http://localhost${path}`, { ...init, headers })
   }
-  return { store, dbs, call }
+  return { store, dbs, call, signIn }
 }
 
 describe('web server', () => {
@@ -49,10 +51,68 @@ describe('web server', () => {
     expect((await call('/api', { token: null })).status).toBe(200)
   })
 
-  it('puts the token in the page and serves assets', async () => {
+  it('never gives the token to someone who only reaches the port', async () => {
+    const { call, store, signIn } = setup()
+    store.save({ name: 'pg', url: 'postgres://u:hunter2@localhost/app' })
+    signIn.issue()
+    for (const path of ['/', '/index.html', '/some/route', '/api', '/api/spec.json', '/session', '/assets/app.js']) {
+      const res = await call(path, { token: null })
+      const all = `${await res.text()} ${JSON.stringify([...res.headers])}`
+      expect(all, path).not.toMatch(/secret|hunter2/)
+    }
+    for (const body of ['', '{}', '{"code":""}', '{"code":"guess"}', '{"code":["x"]}', '{"code":null}']) {
+      const res = await call('/session', { method: 'POST', token: null, body })
+      expect(res.status, body).toBe(401)
+      expect(await res.text()).not.toContain('secret')
+    }
+    expect((await call('/api/connections?token=secret', { token: null })).status).toBe(401)
+  })
+
+  it('signs a page in with a code that works once, or with the token itself', async () => {
+    const { call, signIn } = setup()
+    const code = signIn.issue()
+    const post = (c: string) => call('/session', { method: 'POST', token: null, body: JSON.stringify({ code: c }) })
+    expect(await (await post(code)).json()).toEqual({ token: 'secret' })
+    expect((await post(code)).status).toBe(401)
+    expect(
+      (
+        await call('/session', {
+          method: 'POST',
+          token: null,
+          host: 'evil.example',
+          body: JSON.stringify({ code: signIn.issue() }),
+        })
+      ).status,
+    ).toBe(403)
+    expect((await post('secret')).status).toBe(200)
+  })
+
+  it('downloads a dump with a link that holds no token', async () => {
+    const { call, store } = setup()
+    const c = store.save({ name: 'r', url: 'redis://localhost:1' })
+    const other = store.save({ name: 's', url: 'redis://localhost:2' })
+    expect((await call(`/files/dump/${c.id}?mode=data`, { method: 'POST', token: null })).status).toBe(401)
+    const { url } = (await (await call(`/files/dump/${c.id}?mode=data`, { method: 'POST' })).json()) as { url: string }
+    expect(url).toMatch(new RegExp(`^/files/dump/${c.id}\\?mode=data&code=`))
+    expect(url).not.toContain('secret')
+    // Past the token check, then refused because Redis cannot be dumped.
+    expect((await call(url, { token: null })).status).toBe(400)
+    expect((await call(url.replace(c.id, other.id), { token: null })).status).toBe(401)
+    expect((await call(url.replace(/code=.*/, 'code=x'), { token: null })).status).toBe(401)
+    expect((await call(url.replace('/files/dump/', '/files/import/'), { token: null })).status).toBe(401)
+  })
+
+  it('pins the script of the docs page', async () => {
     const { call } = setup()
-    const page = await (await call('/some/route', { token: null })).text()
-    expect(page).toContain('content="secret"')
+    const html = await (await call('/api', { token: null })).text()
+    const scripts = [...html.matchAll(/<script[^>]*src=[^>]*>/g)].map((m) => m[0])
+    expect(scripts).toHaveLength(1)
+    expect(scripts[0]).toMatch(/@scalar\/api-reference@\d+\.\d+\.\d+\/.* integrity="sha384-[^"]+" crossorigin/)
+  })
+
+  it('serves assets and the page for every other path', async () => {
+    const { call } = setup()
+    expect(await (await call('/some/route', { token: null })).text()).toContain('Pichy DB')
     const asset = await call('/assets/app.js', { token: null })
     expect(asset.headers.get('content-type')).toContain('javascript')
     expect((await call('/../../etc/passwd', { token: null })).status).toBe(200) // the page, not the file
@@ -103,7 +163,7 @@ describe('web server', () => {
   it('refuses a dump of a kind that cannot be dumped', async () => {
     const { call, store } = setup()
     const c = store.save({ name: 'r', url: 'redis://localhost:1' })
-    const res = await call(`/files/dump/${c.id}?token=secret`)
+    const res = await call(`/files/dump/${c.id}`)
     expect(res.status).toBe(400)
     expect(((await res.json()) as { error: string }).error).toMatch(/Postgres and MongoDB/)
   })

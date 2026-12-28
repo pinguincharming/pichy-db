@@ -22,7 +22,8 @@ Everything about Pichy DB in one page. For the short version, see the [README](.
 - **Dump and import**: dump a database to a file, import a dump file, or copy a database straight into another
   connection, e.g. dev into local (Postgres and MongoDB).
 - **MCP server** to list and add connections, browse objects, describe, query and explain.
-- **REST API** with docs at `/api`, the same one the UI uses.
+- **REST API** with docs at `/api`, the same one the UI uses. Set `PICHY_DB_TOKEN` when you start the server and send it
+  in the `X-Pichy-Db-Token` header.
 
 ## Desktop app (macOS and Windows)
 
@@ -249,7 +250,8 @@ Pick a Postgres or MongoDB connection and click **Dump / Import…**:
 ## Command line
 
 ```sh
-pichy-db                                   # the web UI on http://127.0.0.1:7789
+pichy-db                                   # the web UI on http://127.0.0.1:7789, opened in your browser
+pichy-db serve --no-browser                # prints a link instead
 pichy-db conn add local-pg postgres://postgres:secret@localhost:5432/app
 pichy-db conn add --read-only prod-replica postgres://readonly@replica:5432/app
 pichy-db conn rename local-pg work/dev/app
@@ -261,6 +263,10 @@ pichy-db copy dev/app local/app            # everything
 pichy-db copy --mode data --schema public dev/app local/app
 pichy-db mcp                               # the MCP server on stdio
 ```
+
+A link to the web UI works once. To open it in another browser, press Enter in the terminal for a new one. To sign in
+with a token of your own, for example when the server runs in the background, start it with `PICHY_DB_TOKEN` set and
+paste the token into the page.
 
 The desktop app does not put `pichy-db` on your `PATH`. Run it with the app's own Node, which uses the same
 connections as the app:
@@ -323,8 +329,11 @@ macOS, `~/.config` on Linux, `%AppData%` on Windows), for the desktop app and th
 ## Security notes
 
 - The server only answers requests for `localhost`/loopback hosts, which blocks DNS-rebinding attacks, and every API
-  call needs a random token issued per run and put in the page, which blocks other websites from calling the API
-  (CSRF).
+  call needs a random token issued per run. That blocks other websites (CSRF), and other programs, users and containers
+  that can reach the port.
+- The page does not hold the token. The app or `pichy-db serve` opens it with a code in the link that works once, and
+  the page swaps the code for the token. Reload and more windows of the same browser keep working until the server
+  stops.
 - `pichy-db serve` refuses to listen on a non-loopback address.
 - The read-only flag is enforced by the database where it can be: a read-only transaction on Postgres, a read-only
   session on MySQL and read-only mode on SQLite. SQL Server has no such mode, so every run is rolled back at its end,

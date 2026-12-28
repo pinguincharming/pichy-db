@@ -14,6 +14,7 @@ import { RPCHandler } from '@orpc/server/fetch'
 import { ZodToJsonSchemaConverter } from '@orpc/zod/zod4'
 import { Hono, type Context as HonoContext } from 'hono'
 import { secureHeaders } from 'hono/secure-headers'
+import { Codes } from './codes.ts'
 
 export const tokenHeader = 'X-Pichy-Db-Token'
 const legacyTokenHeader = 'X-Altivola-Db-Token'
@@ -21,11 +22,15 @@ export const openapiInfo = { title: 'Pichy DB API', version: '0.1.0' }
 
 export type Deps = Context & {
   /**
-   * Generated per run and put in the page. Requiring it on every API call
-   * stops other websites from driving the API through the browser (CSRF);
-   * the Host check stops DNS rebinding.
+   * Generated per run and required on every API call. That stops other
+   * websites from driving the API through the browser (CSRF), and other
+   * programs, users and containers that can reach the port; the Host check
+   * stops DNS rebinding. The page itself does not hold it: it swaps a code
+   * from its address for it.
    */
   token: string
+  /** One-time codes that sign a page in, for links that whoever starts the server hands out. */
+  signIn?: Codes
   /** The built web app. Without it only the API is served (dev, where Vite serves the page). */
   webDir?: string
   reportError?: (error: unknown) => void
@@ -56,6 +61,11 @@ function transferOptions(c: HonoContext): CopyOptions {
   return { mode: mode as CopyOptions['mode'], schemas }
 }
 
+// The docs page runs on the same address as the app, so its script is pinned to one checked file. To move to another
+// version, change both: openssl dgst -sha384 -binary standalone.js | base64
+const docsScript = 'https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.89.0/dist/browser/standalone.js'
+const docsScriptHash = 'sha384-xe2T/vWpnA8/GyHv6E94/qAF/Ajwj9UzVI2Q5fRon0voFzu5RRIIc+3+XDsFp5zB'
+
 const types: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -68,7 +78,9 @@ const types: Record<string, string> = {
 }
 
 export function createApp(deps: Deps) {
-  const { token, webDir, reportError = console.error, ...context } = deps
+  const { token, signIn = new Codes(), webDir, reportError = console.error, ...context } = deps
+  /** Codes for one download each: a plain link cannot send the token in a header. */
+  const downloads = new Codes()
   const handleError = (error: unknown) => {
     if (error instanceof ORPCError && error.status < 500) return
     if (error instanceof ORPCError && error.status === 502) return // the database said no; the UI shows it
@@ -80,6 +92,7 @@ export function createApp(deps: Deps) {
     plugins: [
       new OpenAPIReferencePlugin({
         schemaConverters: [new ZodToJsonSchemaConverter()],
+        docsScriptUrl: docsScript,
         specGenerateOptions: {
           info: openapiInfo,
           components: { securitySchemes: { token: { type: 'apiKey', in: 'header', name: tokenHeader } } },
@@ -100,30 +113,46 @@ export function createApp(deps: Deps) {
     const open = c.req.method === 'GET' && (path === '/api' || path === '/api/spec.json')
     const guarded = path.startsWith('/rpc/') || path.startsWith('/api/') || path.startsWith('/files/')
     if (guarded && !open) {
-      // A download is a plain link, which cannot send headers.
-      const given =
-        c.req.header(tokenHeader) ??
-        c.req.header(legacyTokenHeader) ??
-        (path.startsWith('/files/dump/') ? c.req.query('token') : undefined)
-      if (!sameToken(given, token)) return c.json({ error: 'missing or wrong token, reload the page' }, 401)
+      const given = c.req.header(tokenHeader) ?? c.req.header(legacyTokenHeader)
+      const download = c.req.method === 'GET' && downloads.valid(c.req.query('code'), path)
+      if (!sameToken(given, token) && !download) {
+        return c.json({ error: 'not signed in, open Pichy DB again or use a new link from its terminal' }, 401)
+      }
     }
     await next()
   })
   app.use(secureHeaders({ xFrameOptions: 'DENY', crossOriginResourcePolicy: 'same-origin' }))
+
+  // The page posts the code from its address (or a token its user pasted) and gets the token.
+  app.post('/session', async (c) => {
+    const { code } = (await c.req.json().catch(() => ({}))) as { code?: unknown }
+    const given = typeof code === 'string' ? code : ''
+    if (!signIn.use(given) && !sameToken(given, token)) return c.json({ error: 'this link was used already' }, 401)
+    return c.json({ token }, 200, { 'Cache-Control': 'no-store' })
+  })
 
   app.use('/rpc/*', async (c, next) => {
     const { matched, response } = await rpc.handle(c.req.raw, { prefix: '/rpc', context })
     if (matched) return c.newResponse(response.body, response)
     await next()
   })
+  // Before /api/*, which would answer for /api too.
+  app.get('/api', async (c) => {
+    const { response } = await openapi.handle(c.req.raw, { prefix: '/api', context })
+    if (!response) return c.notFound()
+    const html = await response.text()
+    return c.html(html.replace(`src="${docsScript}"`, `$& integrity="${docsScriptHash}" crossorigin="anonymous"`))
+  })
   app.use('/api/*', async (c, next) => {
     const { matched, response } = await openapi.handle(c.req.raw, { prefix: '/api', context })
     if (matched) return c.newResponse(response.body, response)
     await next()
   })
-  app.get('/api', async (c) => {
-    const { response } = await openapi.handle(c.req.raw, { prefix: '/api', context })
-    return response ? c.newResponse(response.body, response) : c.notFound()
+
+  // A link for one download, good for a minute.
+  app.post('/files/dump/:id', (c) => {
+    const query = new URLSearchParams({ ...c.req.query(), code: downloads.issue(c.req.path, 60_000) })
+    return c.json({ url: `${c.req.path}?${query}` })
   })
 
   // Streams a dump as a download into the browser's download folder. An
@@ -216,7 +245,7 @@ export function createApp(deps: Deps) {
 
   if (webDir) {
     const root = normalize(webDir)
-    const index = async () => (await readFile(join(root, 'index.html'), 'utf8')).replace('%PICHY_DB_TOKEN%', token)
+    const index = () => readFile(join(root, 'index.html'), 'utf8')
     app.get('*', async (c) => {
       const rel = decodeURIComponent(c.req.path).replace(/^\/+/, '')
       const file = normalize(join(root, rel))

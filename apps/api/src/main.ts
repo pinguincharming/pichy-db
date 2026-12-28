@@ -23,6 +23,7 @@ import {
 } from '@app/core'
 import { serve } from '@hono/node-server'
 import { createApp } from './app.ts'
+import { Codes } from './codes.ts'
 import { runMcp } from './mcp.ts'
 
 declare const __VERSION__: string | undefined
@@ -258,7 +259,8 @@ async function serveCmd(args: string[]) {
 
   const dbs = new Manager()
   const token = process.env.PICHY_DB_TOKEN || process.env.ALTIVOLA_DB_TOKEN || randomBytes(16).toString('hex')
-  const app = createApp({ store, dbs, jobs: new Jobs(dbs), token, webDir: webDir() })
+  const signIn = new Codes()
+  const app = createApp({ store, dbs, jobs: new Jobs(dbs), token, signIn, webDir: webDir() })
 
   const listen = (p: number) =>
     new Promise<ReturnType<typeof serve>>((resolve, reject) => {
@@ -278,8 +280,15 @@ async function serveCmd(args: string[]) {
   const shown =
     host === '0.0.0.0' || host === '::' || host === '' ? 'localhost' : host.includes(':') ? `[${host}]` : host
   const url = `http://${shown}:${actual}`
-  console.info(`Pichy DB ${version} running at ${url} (Ctrl+C to stop)`)
-  if (!values['no-browser']) openBrowser(url)
+  // The code comes after a #, so the browser keeps it to itself, and it works once.
+  const link = () => `${url}/#code=${signIn.issue()}`
+  const browser = !values['no-browser']
+  console.info(`Pichy DB ${version} running at ${browser ? url : link()} (Ctrl+C to stop)`)
+  if (browser) openBrowser(link())
+  if (process.stdin.isTTY) {
+    console.info('Press Enter for a link to open it in another browser. Each link works once.')
+    process.stdin.on('data', () => console.info(link()))
+  }
 
   const stop = async () => {
     server.close()

@@ -11,13 +11,15 @@ import { editor } from '@/components/editor'
 import { Inspector } from '@/components/inspector'
 import { Settings } from '@/components/settings'
 import { Sidebar } from '@/components/sidebar'
+import { SignedOut } from '@/components/signed-out'
 import { ThemeToggle } from '@/components/theme-toggle'
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from '@/components/ui/resizable'
 import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { Workspace } from '@/components/workspace'
-import type { Conn } from '@/lib/api'
+import { type Conn, signIn } from '@/lib/api'
 import { ask } from '@/lib/ask'
+import { codeFromHash } from '@/lib/session'
 import {
   activeConn,
   activeTab,
@@ -210,12 +212,17 @@ function App() {
 const root = document.getElementById('root')
 if (!root) throw new Error('missing #root')
 
-createRoot(root).render(
-  <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <TooltipProvider>
-        <App />
-      </TooltipProvider>
-    </QueryClientProvider>
-  </StrictMode>,
+// Opening a new link in a window that shows this page already only changes the part after the #.
+window.addEventListener('hashchange', () => {
+  if (codeFromHash(window.location.hash)) window.location.reload()
+})
+
+void signIn().then((signedIn) =>
+  createRoot(root).render(
+    <StrictMode>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>{signedIn ? <App /> : <SignedOut />}</TooltipProvider>
+      </QueryClientProvider>
+    </StrictMode>,
+  ),
 )

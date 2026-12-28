@@ -21,7 +21,9 @@
   Do not add a hosted deploy or a Docker image: Pichy DB is desktop only. The desktop app (Tauri) only wraps the
   same server; keep app logic in the server and web.
 - The server only answers loopback hosts and needs the per-run token on `/rpc`, `/api` and `/files`. Keep both checks
-  on every new route. No CORS.
+  on every new route. No CORS. The token never goes into the page, a URL or a log: links carry one-time codes
+  (`apps/api/src/codes.ts`).
+- The web app asks with `ask()` (`apps/web/src/lib/ask.ts`). `confirm`, `alert` and `prompt` show nothing in the desktop app.
 - Each database has one driver in `packages/core/src/drivers/` behind the `Driver` interface in `types.ts`. SQL
   drivers return cells as text (or null), like psql prints them. MySQL, SQLite and SQL Server share `sqldb.ts`.
 - User statements run as written. Values that come from the UI (grid edits) always travel as parameters; identifiers

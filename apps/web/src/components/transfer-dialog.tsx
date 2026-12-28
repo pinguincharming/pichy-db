@@ -121,8 +121,9 @@ export function TransferDialog({ src, onClose }: { src: Conn; onClose: () => voi
       setStatus({ text: 'Checking the connection…' })
       try {
         const { file: name } = await api.connections.dumpCheck({ id: src.id, ...params() })
+        const href = await dumpURL(src.id, params())
         const a = document.createElement('a')
-        a.href = dumpURL(src.id, params())
+        a.href = href
         a.download = name
         document.body.append(a)
         a.click()
