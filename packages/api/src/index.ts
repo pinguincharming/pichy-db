@@ -173,10 +173,10 @@ const connections = {
       s.connId.extend({ query: z.string(), database: z.string().default(''), analyze: z.boolean().default(false) }),
     )
     .output(s.results)
-    .handler(async ({ context, input }) => {
+    .handler(async ({ context, input, signal }) => {
       const { driver } = await openConn(context, input.id)
       try {
-        return { results: await driver.explain(input.database, input.query, input.analyze) }
+        return { results: await driver.explain(input.database, input.query, input.analyze, signal) }
       } catch (e) {
         throw apiError(e)
       }

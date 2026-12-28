@@ -5,6 +5,7 @@
 // key. The UI then sends Changes back, which the driver applies in one
 // transaction through Driver.apply.
 
+import { type SqlToken, sqlTokens } from './sqlsplit.ts'
 import type { Cell, Changes, Column, EditInfo, EditOp } from './types.ts'
 
 /** What differs between SQL databases when writing edits. */
@@ -112,6 +113,54 @@ export function singleTableSelect(stmt: string): string | null {
     if (!selectItemRE.test(item.trim())) return null
   }
   return (m[2] ?? '').trim()
+}
+
+const unquoted = (t: SqlToken) => (t.kind === 'name' ? t.text.slice(1, -1).replaceAll('""', '"') : t.text)
+const fromEnds = 'where group having window order limit offset fetch for union intersect except'.split(' ')
+
+/**
+ * Whether a Postgres select reads every table at most once. Postgres tells which table and column a value comes
+ * from, but not which copy of the table: in a self join the manager's name would be saved on the employee's row.
+ * Only what the rows come from counts, not subqueries in the select list or in conditions.
+ */
+export function readsTablesOnce(stmt: string): boolean {
+  const tokens = [...sqlTokens(stmt)]
+  const seen = new Set<string>()
+  /** One entry per open parenthesis. table: a table name comes next. aside: a subquery the rows do not come from. */
+  const levels = [{ select: false, from: false, table: false, aside: false }]
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i] as SqlToken
+    const level = levels[levels.length - 1]
+    if (!level) return false
+    if (t.kind === 'mark' && t.text === '(') {
+      const aside = level.aside || (level.select && !level.table)
+      levels.push({ select: false, from: level.table, table: level.table, aside })
+      level.table = false
+    } else if (t.kind === 'mark' && t.text === ')') {
+      levels.pop()
+    } else if (t.kind === 'word' && t.text === 'select') {
+      Object.assign(level, { select: true, from: false, table: false })
+    } else if (level.table && t.kind === 'word' && ['values', 'with'].includes(t.text)) {
+      Object.assign(level, { from: false, table: false })
+    } else if (t.kind === 'word' && t.text === 'table' && !level.select) {
+      level.table = true
+    } else if (level.table && (t.kind === 'word' || t.kind === 'name')) {
+      if (t.kind === 'word' && ['only', 'lateral'].includes(t.text)) continue
+      while (tokens[i + 1]?.text === '.' && tokens[i + 2]) i += 2
+      level.table = false
+      const name = unquoted(tokens[i] as SqlToken)
+      if (level.aside || tokens[i + 1]?.text === '(') continue // a function is not a table
+      if (seen.has(name)) return false
+      seen.add(name)
+    } else if (t.kind === 'word' && t.text === 'from' && level.select) {
+      if (tokens[i - 1]?.text !== 'distinct') Object.assign(level, { from: true, table: true })
+    } else if (level.from && (t.text === 'join' || (t.kind === 'mark' && t.text === ','))) {
+      level.table = true
+    } else if (level.from && t.kind === 'word' && fromEnds.includes(t.text)) {
+      level.from = false
+    }
+  }
+  return true
 }
 
 /**

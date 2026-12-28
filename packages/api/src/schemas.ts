@@ -28,6 +28,7 @@ export const result = z.object({
   truncated: z.boolean(),
   ms: z.number(),
   message: z.string().optional(),
+  warning: z.string().optional(),
   error: z.string().optional(),
   edit: z
     .object({

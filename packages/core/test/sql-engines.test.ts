@@ -372,6 +372,18 @@ for (const c of cases) {
       20_000,
     )
 
+    it.skipIf(!c.slow)(
+      'cancels explain analyze on the server',
+      async () => {
+        const slow = c.name === 'sqlserver' ? c.slow : 'select sleep(10) from slimdb_items'
+        const start = Date.now()
+        const [r] = await d.explain('', slow, true, AbortSignal.timeout(500))
+        expect(r?.error).toBe('canceled')
+        expect(Date.now() - start).toBeLessThan(5_000)
+      },
+      20_000,
+    )
+
     it('lists the tree and describes a table', async () => {
       const nodes = await d.tree()
       const group = nodes.find((n) => n.name === c.group)
@@ -488,7 +500,7 @@ describe('mysql only', () => {
 
   beforeAll(async () => {
     container = await new MySqlContainer('mysql:8.4').withDatabase('shop').start()
-    url = container.getConnectionUri()
+    url = container.getConnectionUri(true)
     d = await openMySQL(url, false)
     await must(
       "create table users (id int primary key, name varchar(50)); insert into users values (1, 'a'), (2, 'b'), (3, 'c')",
@@ -499,6 +511,44 @@ describe('mysql only', () => {
     await d?.close()
     await container?.stop()
   }, 60_000)
+
+  it('undoes a transaction left open and starts every run with a fresh session', async () => {
+    const left = await must('start transaction; delete from users where id = 3')
+    expect(left[1]?.message).toBe('1 rows affected (open transaction rolled back at the end of the run)')
+    await d.apply?.('', { object: 'users', ops: [{ op: 'update', key: { id: '1' }, values: { name: 'edited' } }] })
+    expect((await must('select count(*) from users'))[0]?.rows).toEqual([['3']])
+    expect((await must('start transaction; delete from users where id = 3; rollback'))[2]?.message).toBe(
+      '0 rows affected',
+    )
+
+    await must('create database staging; create table staging.users (id int); insert into staging.users values (1)')
+    const state = 'select database(), @x, @@sql_mode, @@character_set_client, connection_id()'
+    const fresh = (await must(state))[0]?.rows[0] ?? []
+    await must("use staging; set @x = 1, sql_mode = ''; set names latin1; create temporary table mine (a int)")
+    const ids = new Set<unknown>()
+    for (let i = 0; i < 8; i++) {
+      const row = (await must(state))[0]?.rows[0] ?? []
+      expect(row.slice(0, 4)).toEqual(fresh.slice(0, 4))
+      ids.add(row[4])
+    }
+    expect(ids.size).toBeLessThanOrEqual(4) // connections are used again
+    await must('use staging')
+    await must('delete from users where id = 2')
+    expect((await must('select count(*) from staging.users'))[0]?.rows).toEqual([['1']])
+    await must("insert into users values (2, 'b')")
+
+    // Without a database in the URL there is none after a USE either.
+    const bare = await openMySQL(`${url.replace(/\/shop$/, '')}?sql_mode='ANSI'`, false)
+    try {
+      for (let i = 0; i < 5; i++) {
+        expect((await must("select database(), @@sql_mode like '%ANSI%'; use staging", bare))[0]?.rows).toEqual([
+          [null, '1'],
+        ])
+      }
+    } finally {
+      await bare.close()
+    }
+  })
 
   it('shows the rows of a select after a # comment', async () => {
     expect((await must('# all users\nselect id from users'))[0]?.rows).toHaveLength(3)
@@ -528,6 +578,10 @@ describe('mysql only', () => {
       }
       await must('select /*!40001 SQL_NO_CACHE */ id as `update` from users # delete', ro)
       await must('with x as (select 1 as a) select * from x', ro)
+      // Still on after the session was reset.
+      for (let i = 0; i < 6; i++) {
+        expect((await must('select @@transaction_read_only', ro))[0]?.rows).toEqual([['1']])
+      }
       expect((await must('select count(*) from users'))[0]?.rows).toEqual([['3']])
     } finally {
       await ro.close()

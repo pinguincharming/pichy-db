@@ -44,6 +44,7 @@ export function compact(results: Result[]) {
     if (r.affected) out.affected = r.affected
     if (r.truncated) out.truncated = true
     if (r.message) out.message = r.message
+    if (r.warning) out.warning = r.warning
     if (r.error) out.error = r.error
     out.ms = r.ms
     return out

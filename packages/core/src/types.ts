@@ -32,6 +32,8 @@ export type Result = {
   truncated: boolean
   ms: number
   message?: string
+  /** Something the user should know about a result that is not an error. */
+  warning?: string
   error?: string
   /** Set when the rows can be edited in the grid. */
   edit?: EditInfo
@@ -69,7 +71,7 @@ export interface Driver {
   tree(): Promise<TreeNode[]>
   describe(database: string, object: string): Promise<Result[]>
   query(database: string, q: string, limit: number, signal?: AbortSignal): Promise<Result[]>
-  explain(database: string, q: string, analyze: boolean): Promise<Result[]>
+  explain(database: string, q: string, analyze: boolean, signal?: AbortSignal): Promise<Result[]>
   /** Writes grid edits. Only drivers whose results can be edited have it. */
   apply?(database: string, changes: Changes): Promise<Result>
   close(): Promise<void>

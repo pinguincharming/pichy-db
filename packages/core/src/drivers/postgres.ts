@@ -1,6 +1,6 @@
 import pg from 'pg'
-import { buildEdit, checkAffected, dialects, editSummary } from '../edit.ts'
-import { firstKeyword, splitSQL } from '../sqlsplit.ts'
+import { buildEdit, checkAffected, dialects, editSummary, readsTablesOnce } from '../edit.ts'
+import { firstKeyword, splitSQL, sqlTokens } from '../sqlsplit.ts'
 import {
   type Cell,
   type Changes,
@@ -9,6 +9,7 @@ import {
   type EditInfo,
   emptyResult,
   errorMessage,
+  ReadOnlyError,
   type Result,
   type TreeNode,
 } from '../types.ts'
@@ -65,18 +66,21 @@ export function pgError(e: unknown): string {
   return s
 }
 
+/** Adds default_transaction_read_only to the options in the URL, which would win over an option passed next to it. */
+function readOnlyURL(url: string): string {
+  const query = url.includes('?') ? url.slice(url.indexOf('?') + 1) : ''
+  const given = new URLSearchParams(query).getAll('options').at(-1)
+  const options = [given, '-c default_transaction_read_only=on'].filter(Boolean).join(' ')
+  return `${url}${url.includes('?') ? '&' : '?'}options=${encodeURIComponent(options)}`
+}
+
 /**
- * Opens a pool of up to 4 connections. readOnly sets
- * default_transaction_read_only, a guard against mistakes and not a security
- * boundary: use a read-only role for that.
+ * Opens a pool of up to 4 connections. With readOnly every statement runs in a read-only transaction. That is a
+ * guard against mistakes and not a security boundary: use a read-only role for that.
  */
 export async function openPostgres(url: string, readOnly: boolean): Promise<Driver> {
-  const cfg = pgConfig(url)
-  const pool = new pg.Pool({
-    ...cfg,
-    max: 4,
-    ...(readOnly ? { options: '-c default_transaction_read_only=on' } : {}),
-  })
+  const cfg = pgConfig(readOnly ? readOnlyURL(url) : url)
+  const pool = new pg.Pool({ ...cfg, max: 4 })
   pool.on('error', () => {}) // an idle connection dropped; the next query reconnects
   try {
     await pool.query('select 1')
@@ -84,7 +88,7 @@ export async function openPostgres(url: string, readOnly: boolean): Promise<Driv
     await pool.end().catch(() => {})
     throw new Error(pgError(e))
   }
-  return new Postgres(pool, cfg)
+  return new Postgres(pool, cfg, readOnly)
 }
 
 class Postgres implements Driver {
@@ -93,6 +97,7 @@ class Postgres implements Driver {
   constructor(
     private pool: pg.Pool,
     private cfg: pg.PoolConfig,
+    private readOnly: boolean,
   ) {}
 
   close() {
@@ -197,44 +202,85 @@ class Postgres implements Driver {
   }
 
   /**
+   * Runs fn on one pooled connection. An aborted signal cancels what it is running. Afterwards the session is reset
+   * in the background: a SET, a temp table or a lock of one run must not reach the next one, which may be another tab.
+   */
+  private async session<T>(signal: AbortSignal | undefined, fn: (client: Tracked) => Promise<T>): Promise<T> {
+    const client = track(await this.pool.connect())
+    let canceling: Promise<void> | undefined
+    const cancel = () => {
+      canceling = this.cancel(client.processID)
+    }
+    signal?.addEventListener('abort', cancel)
+    let broken = false
+    try {
+      return await fn(client)
+    } catch (e) {
+      broken = true
+      throw e
+    } finally {
+      signal?.removeEventListener('abort', cancel)
+      void (async () => {
+        await canceling
+        if (!broken) {
+          const q = client.txStatus === 'I' ? 'discard all' : 'rollback; discard all'
+          for (const text of q.split('; ')) {
+            await client.query({ text, query_timeout: 10_000 } as pg.QueryConfig).catch(() => {
+              broken = true
+            })
+          }
+        }
+        client.release(broken)
+      })()
+    }
+  }
+
+  /**
+   * Starts a transaction that cannot write. The select takes a snapshot, after which Postgres refuses to switch the
+   * transaction back with SET TRANSACTION READ WRITE.
+   */
+  private async beginReadOnly(client: Tracked) {
+    await client.query('begin read only; select 1')
+  }
+
+  /** Runs one statement of a read-only connection. Every one is in a read-only transaction, also after a COMMIT. */
+  private async runReadOnly(client: Tracked, stmt: string, limit: number): Promise<Result> {
+    if (!['begin', 'start'].includes(firstKeyword(stmt))) {
+      if (client.txStatus === 'I') await this.beginReadOnly(client)
+      return this.run(client, stmt, limit)
+    }
+    // The script's own BEGIN may choose an isolation level, which only the start of a transaction can do.
+    if (client.txStatus === 'T') await client.query('commit')
+    const r = await this.run(client, stmt, limit)
+    if (client.txStatus === 'T') await client.query('set transaction read only; select 1')
+    return r
+  }
+
+  /**
    * Runs the statements on one pooled connection, so session state such as
    * SET, temp tables or an explicit BEGIN carries across them.
    */
   async query(_database: string, q: string, limit: number, signal?: AbortSignal): Promise<Result[]> {
     const stmts = splitSQL(q)
     if (!stmts.length) throw new Error('nothing to run')
-    const client = track(await this.pool.connect())
-    const cancel = () => void this.cancel(client.processID)
-    signal?.addEventListener('abort', cancel)
-    let broken = false
-    try {
+    return this.session(signal, async (client) => {
       const out: Result[] = []
       for (const stmt of stmts) {
         if (signal?.aborted) {
           out.push(emptyResult({ statement: stmt, error: 'cancelled' }))
           break
         }
-        const r = await this.run(client, stmt, limit)
+        const r = this.readOnly ? await this.runReadOnly(client, stmt, limit) : await this.run(client, stmt, limit)
         out.push(r)
         if (r.error) break
       }
       // A user transaction left open would leak into the next run on this connection.
-      if (client.txStatus !== 'I') {
-        await client.query('rollback').catch(() => {
-          broken = true
-        })
-        const last = out[out.length - 1]
-        if (last && !last.error)
-          last.message = `${last.message ?? ''} (open transaction rolled back at the end of the run)`.trim()
+      const last = out[out.length - 1]
+      if (client.txStatus !== 'I' && !this.readOnly && last && !last.error) {
+        last.message = `${last.message ?? ''} (open transaction rolled back at the end of the run)`.trim()
       }
       return out
-    } catch (e) {
-      broken = true
-      throw e
-    } finally {
-      signal?.removeEventListener('abort', cancel)
-      client.release(broken)
-    }
+    })
   }
 
   /** Cancels whatever the backend with this pid is running, from another connection. */
@@ -256,8 +302,9 @@ class Postgres implements Driver {
     const start = performance.now()
     try {
       let rows: Rows
+      let reads = false
       if (['select', 'with', 'values', 'table'].includes(firstKeyword(stmt))) {
-        rows = await this.withCursor(client, stmt, limit)
+        ;({ rows, reads } = await this.withCursor(client, stmt, limit))
         r.message = `${Math.min(rows.rows.length, limit > 0 ? limit : Infinity)} rows`
       } else {
         rows = await this.read(client, stmt)
@@ -270,8 +317,12 @@ class Postgres implements Driver {
         r.rows = r.rows.slice(0, limit)
         r.truncated = true
       }
-      // Outside a user transaction only: a failed lookup must not abort it.
-      if (client.txStatus === 'I') r.edit = await this.editInfo(client, r.columns, rows.src)
+      // Outside a user transaction only: a failed lookup must not abort it. A statement that writes is not editable:
+      // after a save it runs again.
+      if (client.txStatus === 'I' && reads) {
+        if (readsTablesOnce(stmt)) r.edit = await this.editInfo(client, r.columns, rows.src)
+        if (r.truncated) r.warning = await this.cutFunctions(client, stmt)
+      }
     } catch (e) {
       r.error = pgError(e)
     }
@@ -284,25 +335,48 @@ class Postgres implements Driver {
    * stream the whole table to us. Statements a cursor cannot hold (SELECT
    * INTO, data-modifying WITH) fall back to running directly.
    */
-  private async withCursor(client: Tracked, stmt: string, limit: number): Promise<Rows> {
-    const inUserTx = client.txStatus !== 'I'
-    if (!inUserTx) await client.query('begin')
+  private async withCursor(client: Tracked, stmt: string, limit: number): Promise<{ rows: Rows; reads: boolean }> {
+    const inTx = client.txStatus !== 'I'
+    if (!inTx) await client.query('begin')
+    else if (this.readOnly) await client.query('savepoint pichy_read')
     try {
       await client.query(`declare ${cursorName} no scroll cursor for ${stmt}`)
     } catch (e) {
-      if (inUserTx) throw e
-      await client.query('rollback')
-      return this.read(client, stmt)
+      if (inTx && !this.readOnly) throw e
+      await client.query(inTx ? 'rollback to savepoint pichy_read' : 'rollback')
+      return { rows: await this.read(client, stmt), reads: false }
     }
     const fetch = limit > 0 ? `fetch forward ${limit + 1} from ${cursorName}` : `fetch all from ${cursorName}`
     try {
       const rows = await this.read(client, fetch)
-      if (inUserTx) await client.query(`close ${cursorName}`)
+      if (inTx) await client.query(`close ${cursorName}`)
       else await client.query('commit')
-      return rows
+      return { rows, reads: true }
     } catch (e) {
-      if (!inUserTx) await client.query('rollback').catch(() => {})
+      if (!inTx) await client.query('rollback').catch(() => {})
       throw e
+    }
+  }
+
+  /**
+   * A select that stops at the row limit also stops the functions in it. Names the ones that may have been called to
+   * change something, so nobody takes "select archive(id) from orders" for done.
+   */
+  private async cutFunctions(client: pg.PoolClient, stmt: string): Promise<string | undefined> {
+    const tokens = [...sqlTokens(stmt)]
+    const called = tokens.filter((t, i) => (t.kind === 'word' || t.kind === 'name') && tokens[i + 1]?.text === '(')
+    const names = called.map((t) => (t.kind === 'name' ? t.text.slice(1, -1) : t.text))
+    try {
+      const res = await client.query<{ name: string }>(
+        `select distinct p.proname as name from pg_proc p join pg_language l on l.oid = p.prolang
+        where p.proname = any($1) and p.provolatile = 'v' and l.lanname not in ('internal', 'c')
+          and p.pronamespace <> 'pg_catalog'::regnamespace order by 1`,
+        [names],
+      )
+      if (!res.rows.length) return undefined
+      return `${res.rows.map((r) => `${r.name}()`).join(', ')} ran only for the rows read here`
+    } catch {
+      return undefined
     }
   }
 
@@ -354,6 +428,7 @@ class Postgres implements Driver {
    * would cast '42' in SQL.
    */
   async apply(_database: string, c: Changes): Promise<Result> {
+    if (this.readOnly) throw new ReadOnlyError()
     if (!c.ops.length) throw new Error('no changes')
     const start = performance.now()
     const client = await this.pool.connect()
@@ -402,27 +477,26 @@ class Postgres implements Driver {
    * Explains the first statement. With analyze the statement really runs, so
    * it runs inside a transaction that is rolled back.
    */
-  async explain(_database: string, q: string, analyze: boolean): Promise<Result[]> {
+  async explain(_database: string, q: string, analyze: boolean, signal?: AbortSignal): Promise<Result[]> {
     const stmt = splitSQL(q)[0]
     if (!stmt) throw new Error('nothing to explain')
-    const client = await this.pool.connect()
     const r = emptyResult({ title: 'Plan', statement: stmt })
     const start = performance.now()
-    try {
-      await client.query('begin')
-      const rows = await this.read(
-        client,
-        `explain (${analyze ? 'analyze, buffers, format text' : 'format text'}) ${stmt}`,
-      )
-      r.columns = rows.columns
-      r.rows = rows.rows
-      r.message = rows.tag
-    } catch (e) {
-      r.error = pgError(e)
-    } finally {
-      await client.query('rollback').catch(() => {})
-      client.release()
-    }
+    await this.session(signal, async (client) => {
+      if (this.readOnly) await this.beginReadOnly(client)
+      else await client.query('begin')
+      try {
+        const rows = await this.read(
+          client,
+          `explain (${analyze ? 'analyze, buffers, format text' : 'format text'}) ${stmt}`,
+        )
+        r.columns = rows.columns
+        r.rows = rows.rows
+        r.message = rows.tag
+      } catch (e) {
+        r.error = pgError(e)
+      }
+    })
     r.ms = Math.round(performance.now() - start)
     return [r]
   }

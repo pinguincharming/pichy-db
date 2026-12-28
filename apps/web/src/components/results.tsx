@@ -269,6 +269,7 @@ function Meta({ r, editable }: { r: Result; editable: boolean }) {
           · more rows exist, raise the limit or refine the query
         </span>
       )}
+      {r.warning && <span className="text-amber-600 dark:text-amber-400"> · {r.warning}</span>}
       {editable && r.edit && (
         <span>
           {' · '}

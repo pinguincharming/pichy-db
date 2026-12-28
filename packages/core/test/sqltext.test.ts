@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildEdit, dialects, editInfoFor, editSummary, singleTableSelect } from '../src/edit.ts'
+import { buildEdit, dialects, editInfoFor, editSummary, readsTablesOnce, singleTableSelect } from '../src/edit.ts'
 import { isLocalTarget, sameServer } from '../src/localtarget.ts'
 import {
   firstKeyword,
@@ -171,6 +171,29 @@ it('singleTableSelect', () => {
     'update users set a = 1': null,
   }
   for (const [stmt, want] of Object.entries(cases)) expect(singleTableSelect(stmt), stmt).toBe(want)
+})
+
+it('readsTablesOnce', () => {
+  const cases: Record<string, boolean> = {
+    'select e.id, m.name from employees e join employees m on m.id = e.manager_id': false,
+    'select e.id, m.values from public.employees e, "employees" m where m.id = e.manager_id': false,
+    'with m as (select * from employees) select e.id, m.name from employees e join m on true': false,
+    'with x as (select * from employees) select a.id, b.name from x a cross join x b': false,
+    'select * from (select e.id, m.name from employees e join employees m on true) s': false,
+    'select * from (employees e left join lateral (select * from employees) m on true)': false,
+    'select id, name from employees union all select id, name from employees': false,
+    'select * from employees': true,
+    'table employees': true,
+    'select u.name as who, id, age + 1 as next from t.users u order by id, name': true,
+    'select u.* from users u join orders o on o.user_id = u.id, regions r where u.a = r.a': true,
+    'select id, (select count(*) from users) from users where id in (select manager_id from users)': true,
+    'select id from users where a is distinct from b and extract(year from at) = 1 and extract(day from at) = 2': true,
+    'with m as (select * from users where id < 5) select id, name from m': true,
+    "select id from users -- join users\n where name = 'from users, users'": true,
+    'select u.id from users u, generate_series(1, 2) a, generate_series(1, 2) b': true,
+    'select id from only users tablesample bernoulli (10) group by id, name for update of users': true,
+  }
+  for (const [stmt, want] of Object.entries(cases)) expect(readsTablesOnce(stmt), stmt).toBe(want)
 })
 
 it('buildEdit', () => {

@@ -559,6 +559,9 @@
                           "message": {
                             "type": "string"
                           },
+                          "warning": {
+                            "type": "string"
+                          },
                           "error": {
                             "type": "string"
                           },
@@ -736,6 +739,9 @@
                           "message": {
                             "type": "string"
                           },
+                          "warning": {
+                            "type": "string"
+                          },
                           "error": {
                             "type": "string"
                           },
@@ -909,6 +915,9 @@
                             "type": "number"
                           },
                           "message": {
+                            "type": "string"
+                          },
+                          "warning": {
                             "type": "string"
                           },
                           "error": {
@@ -1135,6 +1144,9 @@
                       "type": "number"
                     },
                     "message": {
+                      "type": "string"
+                    },
+                    "warning": {
                       "type": "string"
                     },
                     "error": {

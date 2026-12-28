@@ -480,9 +480,18 @@ class SQLServerEngine implements SqlEngine {
    * the statement. With analyze the statement runs under STATISTICS PROFILE
    * in a transaction that is rolled back.
    */
-  async explain(stmt: string, analyze: boolean): Promise<Result> {
+  async explain(stmt: string, analyze: boolean, signal?: AbortSignal): Promise<Result> {
     const { parent, done } = await this.pin()
-    const batch = (q: string) => request(parent).batch(q)
+    const batch = async (q: string, signal?: AbortSignal) => {
+      const r = request(parent)
+      const cancel = () => r.cancel()
+      signal?.addEventListener('abort', cancel, { once: true })
+      try {
+        return await r.batch(q)
+      } finally {
+        signal?.removeEventListener('abort', cancel)
+      }
+    }
     // The plan is the last result set: SHOWPLAN_TEXT first echoes the
     // statement, STATISTICS PROFILE follows the statement's own rows.
     const lastSet = (res: sql.IResult<unknown>): Result => {
@@ -495,7 +504,7 @@ class SQLServerEngine implements SqlEngine {
       if (!analyze) {
         await batch('set showplan_text on')
         try {
-          return lastSet(await batch(stmt))
+          return lastSet(await batch(stmt, signal))
         } finally {
           await batch('set showplan_text off').catch(() => {})
         }
@@ -503,7 +512,7 @@ class SQLServerEngine implements SqlEngine {
       await batch('begin transaction')
       try {
         await batch('set statistics profile on')
-        const r = lastSet(await batch(stmt))
+        const r = lastSet(await batch(stmt, signal))
         await batch('set statistics profile off').catch(() => {})
         return r
       } finally {

@@ -240,9 +240,9 @@ class D1Engine implements SqlEngine {
   }
 
   /** EXPLAIN QUERY PLAN, like SQLite. analyze is ignored. */
-  async explain(stmt: string): Promise<Result> {
+  async explain(stmt: string, _analyze: boolean, signal?: AbortSignal): Promise<Result> {
     try {
-      return emptyResult(rowsOf(await this.client.one(`explain query plan ${stmt}`), 0))
+      return emptyResult(rowsOf(await this.client.one(`explain query plan ${stmt}`, [], signal), 0))
     } catch (e) {
       return emptyResult({ error: errorMessage(e) })
     }

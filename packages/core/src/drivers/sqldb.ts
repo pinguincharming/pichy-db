@@ -41,6 +41,9 @@ export interface Session extends Queryer {
   rows(stmt: string, limit: number, signal?: AbortSignal): Promise<Rows & { truncated: boolean }>
   /** Runs a statement that returns no rows and gives the number of rows it changed. */
   exec(stmt: string, signal?: AbortSignal): Promise<number>
+  /** Whether a transaction is still open, which release() undoes. Only set where the driver can tell. */
+  openTransaction?(): boolean
+  /** Gives the connection back. The next run must not see any state of this one. */
   release(): Promise<void>
 }
 
@@ -72,7 +75,7 @@ export interface SqlEngine {
   resolve(q: Queryer, ref: string): Promise<TableRef>
   describe(q: Queryer, t: TableRef): Promise<Result[]>
   /** Returns the plan of one statement; failures go in Result.error. */
-  explain(stmt: string, analyze: boolean): Promise<Result>
+  explain(stmt: string, analyze: boolean, signal?: AbortSignal): Promise<Result>
   session(): Promise<Session>
   /** Runs fn in a transaction, committed when fn resolves and rolled back when it throws. */
   transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T>
@@ -156,6 +159,10 @@ export class SqlDB implements Driver {
         out.push(r)
         if (r.error) break
       }
+      const last = out[out.length - 1]
+      if (last && !last.error && session.openTransaction?.()) {
+        last.message = `${last.message ?? ''} (open transaction rolled back at the end of the run)`.trim()
+      }
     } finally {
       await session.release()
     }
@@ -212,7 +219,7 @@ export class SqlDB implements Driver {
     if (edit) r.edit = edit
   }
 
-  async explain(_database: string, q: string, analyze: boolean): Promise<Result[]> {
+  async explain(_database: string, q: string, analyze: boolean, signal?: AbortSignal): Promise<Result[]> {
     const stmts = this.eng.split(q)
     const stmt = stmts[0]
     if (stmt === undefined) throw new Error('nothing to explain')
@@ -220,7 +227,8 @@ export class SqlDB implements Driver {
       return [emptyResult({ title: 'Plan', statement: stmt, error: readOnlyMessage })]
     }
     const start = performance.now()
-    const r = await this.eng.explain(stmt, analyze)
+    const r = await this.eng.explain(stmt, analyze, signal)
+    if (signal?.aborted) r.error = 'canceled'
     r.title = 'Plan'
     r.statement = stmt
     r.ms = Math.round(performance.now() - start)

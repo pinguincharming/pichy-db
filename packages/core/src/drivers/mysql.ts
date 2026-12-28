@@ -216,16 +216,19 @@ function all(conn: PoolConnection, sql: string, args: Cell[] = []): Promise<Rows
   })
 }
 
-/** Runs a statement on conn and returns the rows it changed. */
-function exec(conn: PoolConnection, sql: string, args: Cell[] = []): Promise<number> {
+/** Runs a statement on conn and returns the rows it changed, and whether a transaction is open after it. */
+function execStatus(conn: PoolConnection, sql: string, args: Cell[] = []): Promise<{ n: number; inTx: boolean }> {
   return new Promise((resolve, reject) => {
     conn.query({ sql, values: args }, (err, res) => {
       if (err) return reject(err)
-      const n = (res as { affectedRows?: number } | undefined)?.affectedRows
-      resolve(typeof n === 'number' ? n : 0)
+      const { affectedRows, serverStatus } = (res ?? {}) as { affectedRows?: number; serverStatus?: number }
+      resolve({ n: affectedRows ?? 0, inTx: ((serverStatus ?? 0) & 1) !== 0 }) // SERVER_STATUS_IN_TRANS
     })
   })
 }
+
+/** Runs a statement on conn and returns the rows it changed. */
+const exec = async (conn: PoolConnection, sql: string, args: Cell[] = []) => (await execStatus(conn, sql, args)).n
 
 /**
  * Connects to MySQL or MariaDB. readOnly makes every session's transactions
@@ -291,11 +294,8 @@ class MySQLEngine implements SqlEngine {
     return new Promise((resolve, reject) => {
       this.p.getConnection(async (err, conn) => {
         if (err) return reject(err)
-        if (this.ready.has(conn)) return resolve(conn)
         try {
-          // Go's driver sends these the same way, as SET name=value.
-          for (const [k, v] of this.vars) await exec(conn, `SET ${k}=${v}`)
-          this.ready.add(conn)
+          await this.prepare(conn)
           resolve(conn)
         } catch (e) {
           conn.destroy()
@@ -303,6 +303,33 @@ class MySQLEngine implements SqlEngine {
         }
       })
     })
+  }
+
+  private async prepare(conn: PoolConnection): Promise<void> {
+    if (this.ready.has(conn)) return
+    // Go's driver sends these the same way, as SET name=value.
+    for (const [k, v] of this.vars) await exec(conn, `SET ${k}=${v}`)
+    this.ready.add(conn)
+  }
+
+  /**
+   * Resets a connection a user's script ran on and gives it back: an open transaction, USE, SET and temp tables must
+   * not reach the next run, which may be another tab. COM_CHANGE_USER does what a new connection would, default
+   * database and character set included, for one round trip or two.
+   */
+  private async recycle(conn: PoolConnection): Promise<void> {
+    this.ready.delete(conn)
+    try {
+      // mysql2 would keep the character set of a SET NAMES, so name the one new connections get.
+      const charset = this.options.charset ?? 'UTF8MB4_UNICODE_CI'
+      await new Promise<void>((resolve, reject) =>
+        conn.changeUser({ charset }, (err) => (err ? reject(err) : resolve())),
+      )
+      await this.prepare(conn)
+      conn.release()
+    } catch {
+      conn.destroy()
+    }
   }
 
   private async with<T>(fn: (c: PoolConnection) => Promise<T>): Promise<T> {
@@ -326,6 +353,7 @@ class MySQLEngine implements SqlEngine {
 
   async session(): Promise<Session> {
     const conn = await this.acquire()
+    let inTx = false
     const withAbort = async <T>(signal: AbortSignal | undefined, run: (kill: () => void) => Promise<T>) => {
       let killing: Promise<void> | undefined
       const kill = () => {
@@ -342,7 +370,12 @@ class MySQLEngine implements SqlEngine {
     }
     return {
       all: (sql, args) => all(conn, sql, args),
-      exec: (stmt, signal) => withAbort(signal, () => exec(conn, stmt)),
+      exec: (stmt, signal) =>
+        withAbort(signal, async () => {
+          const res = await execStatus(conn, stmt)
+          inTx = res.inTx
+          return res.n
+        }),
       rows: (stmt, limit, signal) =>
         withAbort(
           signal,
@@ -382,7 +415,9 @@ class MySQLEngine implements SqlEngine {
               q.on('end', finish)
             }),
         ),
-      release: async () => conn.release(),
+      openTransaction: () => inTx,
+      // In the background, so the answer does not wait for it.
+      release: async () => void this.recycle(conn),
     }
   }
 
@@ -502,8 +537,13 @@ class MySQLEngine implements SqlEngine {
    * inside a transaction that is rolled back, since both really run the
    * statement.
    */
-  async explain(stmt: string, analyze: boolean): Promise<Result> {
+  async explain(stmt: string, analyze: boolean, signal?: AbortSignal): Promise<Result> {
     return this.with(async (conn) => {
+      let killing: Promise<void> | undefined
+      const kill = () => {
+        killing = this.kill(conn)
+      }
+      signal?.addEventListener('abort', kill, { once: true })
       const run = async (sql: string) => emptyResult(await all(conn, sql))
       try {
         if (!analyze) return await run(`explain ${stmt}`)
@@ -518,6 +558,9 @@ class MySQLEngine implements SqlEngine {
         }
       } catch (e) {
         return emptyResult({ error: errorMessage(e) })
+      } finally {
+        signal?.removeEventListener('abort', kill)
+        await killing
       }
     })
   }

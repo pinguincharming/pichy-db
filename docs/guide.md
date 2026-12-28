@@ -107,6 +107,11 @@ You can keep several tables expanded. Click a table again to collapse it.
 Double-click to preview its rows. Double-click again to return to the same query and results. Use **Run** to refresh.
 If you changed the SQL, Pichy DB keeps your edits and opens a separate preview.
 
+Every run starts with a fresh session. Settings such as `SET search_path` or `USE`, temp tables and an open transaction
+last for all statements of one run and are gone afterwards, also when another tab uses the same connection. Run a
+transaction from `BEGIN` to `COMMIT` in one go; one that is left open is rolled back, and the result says so. SQLite is
+the exception: it has one session for as long as the connection is open.
+
 Pichy DB names a query locally when you run it. It uses a leading comment like `-- Monthly revenue`
 or a short description of the SQL. Unsupported statements fall back to a preview of the first line.
 Double-click a sidebar query to rename it. A manual name stays until you clear it.

@@ -217,7 +217,7 @@ class MongoDriver implements Driver {
   }
 
   // Explains the first statement, which must be a find, aggregate or count.
-  async explain(database: string, q: string, analyze: boolean): Promise<Result[]> {
+  async explain(database: string, q: string, analyze: boolean, signal?: AbortSignal): Promise<Result[]> {
     const stmts = parseMongo(q)
     const st = stmts[0]
     if (st?.kind !== 'call' || !st.coll) {
@@ -258,7 +258,7 @@ class MongoDriver implements Driver {
     const start = performance.now()
     let r: Result
     try {
-      r = await command(db, { explain: inner, verbosity })
+      r = await command(db, { explain: inner, verbosity }, signal)
     } catch (e) {
       r = emptyResult({ error: errorMessage(e) })
     }
