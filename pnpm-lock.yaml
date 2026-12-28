@@ -242,6 +242,9 @@ importers:
       '@app/api':
         specifier: workspace:*
         version: link:../../packages/api
+      '@app/core':
+        specifier: workspace:*
+        version: link:../../packages/core
       '@app/ui':
         specifier: workspace:*
         version: link:../../packages/ui

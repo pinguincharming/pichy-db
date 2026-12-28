@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@app/api": "workspace:*",
+    "@app/core": "workspace:*",
     "@app/ui": "workspace:*",
     "@codemirror/autocomplete": "^6.20.4",
     "@codemirror/commands": "^6.11.1",

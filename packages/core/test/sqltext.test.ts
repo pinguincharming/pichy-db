@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { buildEdit, dialects, editInfoFor, editSummary, singleTableSelect } from '../src/edit.ts'
-import { isLocalTarget } from '../src/localtarget.ts'
+import { isLocalTarget, sameServer } from '../src/localtarget.ts'
 import { firstKeyword, splitQualified, splitSQL, splitTSQL } from '../src/sqlsplit.ts'
 
 describe('splitSQL', () => {
@@ -63,6 +63,22 @@ it('isLocalTarget', () => {
   expect(local('mongodb://localhost:1,db.example.com:2/x')).toBe(false)
   expect(local('postgres://u:p@10.0.0.4/app')).toBe(false)
   expect(isLocalTarget({ url: 'sqlite:///tmp/a.db', kind: 'sqlite' })).toBe(true)
+  // Postgres takes the host from the parameters too.
+  expect(local('postgres:///app')).toBe(true)
+  expect(local('postgres:///app?host=prod.example.com')).toBe(false)
+  expect(local('postgres://localhost/app?host=prod.example.com&port=6432')).toBe(false)
+  expect(local('postgres:///app?host=localhost&hostaddr=10.0.0.4')).toBe(false)
+  expect(local('postgres:///app?host=/var/run/postgresql')).toBe(true)
+  expect(local('postgres:///app?host=127.0.0.1&port=5433')).toBe(true)
+})
+
+it('sameServer', () => {
+  const same = (a: string, b: string) => sameServer({ url: a, kind: 'postgres' }, { url: b, kind: 'postgres' })
+  expect(same('postgres://a:x@localhost/app', 'postgres://b@127.0.0.1:5432/other')).toBe(true)
+  expect(same('postgres://DB.example/app', 'postgres:///app?host=db.example')).toBe(true)
+  expect(same('postgres://localhost:5433/app', 'postgres://localhost/app')).toBe(false)
+  expect(same('postgres://db1.example/app', 'postgres://db2.example/app')).toBe(false)
+  expect(sameServer({ url: 'mongodb://a:1,b:2/x', kind: 'mongo' }, { url: 'mongodb://b:2', kind: 'mongo' })).toBe(true)
 })
 
 it('singleTableSelect', () => {

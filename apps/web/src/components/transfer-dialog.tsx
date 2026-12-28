@@ -1,3 +1,4 @@
+import { isLocalTarget } from '@app/core/localtarget'
 import { cn } from 'cn'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
@@ -12,13 +13,6 @@ import { storage } from '@/lib/storage'
 
 type Action = 'dump' | 'import' | 'copy'
 type Mode = 'all' | 'schema' | 'data'
-
-function isLocalURL(u: string, kind: Conn['kind']) {
-  if (kind === 'sqlite') return true
-  const m = /^[a-z+]+:\/\/(?:[^@/]*@)?([^/?]*)/i.exec(u)
-  const hosts = m?.[1] ? m[1].split(',') : ['localhost']
-  return hosts.every((h) => /^(localhost|127(\.\d+){3}|\[::1\]|host\.docker\.internal)(:\d+)?$/i.test(h))
-}
 
 const actions: Record<Action, { label: string; button: string; intro: (src: Conn) => string }> = {
   dump: {
@@ -55,7 +49,7 @@ export function TransferDialog({ src, onClose }: { src: Conn; onClose: () => voi
       conns
         .filter((c) => c.kind === src.kind && c.id !== src.id && !c.readOnly)
         // dev into local is the usual case
-        .sort((a, b) => Number(isLocalURL(b.url, b.kind)) - Number(isLocalURL(a.url, a.kind))),
+        .sort((a, b) => Number(isLocalTarget(b)) - Number(isLocalTarget(a))),
     [conns, src],
   )
   useEffect(() => {
@@ -96,7 +90,7 @@ export function TransferDialog({ src, onClose }: { src: Conn; onClose: () => voi
 
   const t = action === 'import' ? src : conns.find((c) => c.id === target)
   const writes = action !== 'dump'
-  const remote = writes && t && !isLocalURL(t.url, t.kind)
+  const remote = writes && t && !isLocalTarget(t)
   const objs = src.kind === 'mongo' ? 'collections' : 'tables'
   let effect = ''
   if (writes && t) {
@@ -220,7 +214,7 @@ export function TransferDialog({ src, onClose }: { src: Conn; onClose: () => voi
                   {targets.map((c) => (
                     <option key={c.id} value={c.id}>
                       {c.name}
-                      {isLocalURL(c.url, c.kind) ? '  (local)' : ''}
+                      {isLocalTarget(c) ? '  (local)' : ''}
                     </option>
                   ))}
                 </select>
