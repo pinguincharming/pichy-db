@@ -2,6 +2,7 @@ import { Bookmark, GitCompare, RotateCcw } from 'lucide-react'
 import { useState } from 'react'
 import { toast } from 'sonner'
 import { compareRows, keyOptions, type Run, type Snapshot } from '@/lib/analysis'
+import { ask } from '@/lib/ask'
 import { inspectRun, type QTab, queryTitle, timelineRuns, toggleSavedRun, updateTab } from '@/lib/state'
 import { editor } from './editor'
 import { Button } from './ui/button'
@@ -135,12 +136,12 @@ export function Runs({ tab, onClose }: { tab: QTab; onClose: () => void }) {
   const saved = tab.savedRuns?.some((r) => r.number === run?.number) ?? false
   const result = run?.results[index],
     old = prior?.results[index]
-  function restore() {
+  async function restore() {
     const view = editor.view
     if (!run || !view || run.clipped) return
     if (
       ((view.state.doc.length && view.state.doc.toString() !== run.sql) || tab.db !== run.database) &&
-      !confirm('Restore the query and its database selection? This replaces the editor text without executing it.')
+      !(await ask('The editor text and the database selection are replaced. Nothing is executed.', 'Restore query'))
     )
       return
     view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: run.sql }, selection: { anchor: 0 } })

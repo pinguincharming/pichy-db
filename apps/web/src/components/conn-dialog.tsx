@@ -12,6 +12,7 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { api, type Conn, message } from '@/lib/api'
+import { ask } from '@/lib/ask'
 import { closeTab, forgetTree, loadConnections, selectConnection, setConns, useApp } from '@/lib/state'
 
 type Status = { text: string; kind?: 'ok' | 'err' }
@@ -55,9 +56,10 @@ export function ConnDialog({ conn, onClose }: { conn?: Conn; onClose: () => void
   async function remove() {
     if (
       !conn ||
-      !confirm(
-        `Delete connection "${conn.name}"? Its open and archived queries and their saved runs will also be deleted.`,
-      )
+      !(await ask(
+        `Connection "${conn.name}" will be deleted, with its open and archived queries and their saved runs.`,
+        'Delete connection',
+      ))
     )
       return
     try {

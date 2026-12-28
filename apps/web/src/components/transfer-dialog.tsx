@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import { api, type Conn, dumpURL, type Job, message, uploadImport } from '@/lib/api'
+import { ask } from '@/lib/ask'
 import { forgetTree, useApp } from '@/lib/state'
 import { storage } from '@/lib/storage'
 
@@ -142,10 +143,10 @@ export function TransferDialog({ src, onClose }: { src: Conn; onClose: () => voi
       return
     }
     if (!t) return
-    const what = { all: 'everything', schema: 'the schema', data: 'the data' }[mode]
+    const what = { all: 'Everything', schema: 'The schema', data: 'The data' }[mode]
     if (action === 'import') {
       if (!file) return setStatus({ text: 'Pick a dump file first', kind: 'err' })
-      if (!confirm(`Import ${file.name} into ${t.name}? ${effect}`)) return
+      if (!(await ask(`${file.name} goes into ${t.name}. ${effect}`, 'Import'))) return
       setStatus({ text: `Uploading ${file.name}…` })
       try {
         const j = await uploadImport(src.id, file, { ...params(), confirm: confirmName })
@@ -157,7 +158,7 @@ export function TransferDialog({ src, onClose }: { src: Conn; onClose: () => voi
       }
       return
     }
-    if (!confirm(`Copy ${what} of ${src.name} into ${t.name}? ${effect}`)) return
+    if (!(await ask(`${what} of ${src.name} goes into ${t.name}. ${effect}`, 'Copy'))) return
     try {
       const j = await api.transfer.copy({
         source: src.id,

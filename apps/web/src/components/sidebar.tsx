@@ -23,6 +23,7 @@ import { DropdownMenu } from 'radix-ui'
 import { useEffect, useRef, useState } from 'react'
 import { Button } from '@/components/ui/button'
 import { api, type Conn, type TreeNode } from '@/lib/api'
+import { ask } from '@/lib/ask'
 import {
   activateTab,
   activeConn,
@@ -436,9 +437,9 @@ function QueryRow({
   const archived = !!tab.archivedAt
   const dirty = Object.values(tab.pending).some(pendingCount)
   const label = queryTitle(tab)
-  const remove = () => {
-    if (window.confirm(`Delete “${label}” and its saved runs?${dirty ? ' Unsaved grid edits will be lost.' : ''}`))
-      closeTab(tab.id)
+  const remove = async () => {
+    const text = `“${label}” will be deleted, with its saved runs.${dirty ? ' Unsaved grid edits will be lost.' : ''}`
+    if (await ask(text, 'Delete query')) closeTab(tab.id)
   }
   const lastRun = tab.lastRun
   const status = tab.running

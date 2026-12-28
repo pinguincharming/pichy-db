@@ -8,6 +8,7 @@ import { toast } from 'sonner'
 import { create } from 'zustand'
 import { captureRun, type Run } from './analysis'
 import { api, type Cell, type Conn, message, type Result, type TreeNode } from './api'
+import { ask } from './ask'
 import { storage } from './storage'
 
 /** Grid edits waiting for Submit, per result. Keys of upd/del are row indexes, of the inner maps column indexes. */
@@ -411,7 +412,10 @@ export async function runQuery(
     return
   }
   const dirty = Object.values(tab.pending).some((p) => pendingCount(p) > 0)
-  if (dirty && !keepPending && !confirm('Discard the unsaved changes in the results?')) return
+  if (dirty && !keepPending) {
+    if (!(await ask('The unsaved changes in the results will be lost.', 'Discard changes'))) return
+    if (running.has(tab.id)) return
+  }
   const ctrl = new AbortController()
   running.set(tab.id, ctrl)
   updateTab(tab.id, { running: true, used: Date.now() })

@@ -4,6 +4,7 @@ import { PanelLeft, PanelRight, Search } from 'lucide-react'
 import { StrictMode, useCallback, useEffect, useLayoutEffect, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Activity } from '@/components/activity'
+import { AskDialog } from '@/components/ask-dialog'
 import { CommandPalette } from '@/components/command-palette'
 import { ConnDialog } from '@/components/conn-dialog'
 import { editor } from '@/components/editor'
@@ -16,6 +17,7 @@ import { Toaster } from '@/components/ui/sonner'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { Workspace } from '@/components/workspace'
 import type { Conn } from '@/lib/api'
+import { ask } from '@/lib/ask'
 import {
   activeConn,
   activeTab,
@@ -87,7 +89,7 @@ function App() {
   }, [])
 
   useEffect(() => {
-    const onReload = (event: KeyboardEvent) => {
+    const onReload = async (event: KeyboardEvent) => {
       const modifier = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
       if (!modifier || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'r') return
       event.preventDefault()
@@ -99,7 +101,7 @@ function App() {
         editing !== undefined || tabs.some((tab) => tab.running || Object.values(tab.pending).some(pendingCount))
       if (
         needsConfirmation &&
-        !window.confirm('Reload Pichy DB? Unsaved grid or connection changes and in-progress results may be lost.')
+        !(await ask('Unsaved grid or connection changes and in-progress results may be lost.', 'Reload Pichy DB'))
       )
         return
 
@@ -199,6 +201,7 @@ function App() {
       )}
       {utility === 'activity' && <Activity onClose={() => setUtility(null)} />}
       {editing !== undefined && <ConnDialog conn={editing ?? undefined} onClose={() => setEditing(undefined)} />}
+      <AskDialog />
       <Toaster position="bottom-center" />
     </div>
   )

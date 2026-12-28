@@ -19,6 +19,7 @@ import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { summarize } from '@/lib/analysis'
 import { api, type Conn, message, type Result } from '@/lib/api'
+import { ask } from '@/lib/ask'
 import {
   asCSV,
   asJSON,
@@ -82,7 +83,8 @@ export function Results() {
     const ops = buildOps(r, conn, pending)
     if (!ops.length) return setPending(undefined)
     const dels = Object.keys(pending.del).length
-    if (dels && !confirm(`Delete ${dels} row${dels === 1 ? '' : 's'} from ${r.edit.object}?`)) return
+    const rows = `${dels} row${dels === 1 ? '' : 's'}`
+    if (dels && !(await ask(`${rows} will be deleted from ${r.edit.object}.`, `Delete ${rows}`))) return
     setSaving(true)
     try {
       const res = await api.connections.edit({
