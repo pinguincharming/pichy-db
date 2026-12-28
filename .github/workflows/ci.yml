@@ -29,3 +29,18 @@ jobs:
       - run: pnpm build
       - name: OpenAPI spec is up to date
         run: pnpm openapi && git diff --exit-code apps/api/openapi.json
+
+  # The Windows app starts and stops the same server, and no other job runs it there.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Start, stop and orphan the server
+        working-directory: apps/api
+        run: pnpm exec vitest run test/parent.test.ts test/app.test.ts

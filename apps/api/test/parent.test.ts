@@ -37,6 +37,13 @@ describe('the server started by the desktop app', () => {
     await exit
   }, 15_000)
 
+  it('keeps running while the app is open', async () => {
+    const { s, call } = await serve('--stop-with-parent')
+    await wait(6_000) // longer than the watcher waits before it ends the process
+    expect((await call('/api/health')).status).toBe(200)
+    expect(s.exitCode).toBeNull()
+  }, 20_000)
+
   it('stops even while a SQLite query keeps it busy', async () => {
     const { s, call } = await serve('--stop-with-parent')
     const { connection } = (await (await call('/api/connections/sample', {})).json()) as { connection: { id: string } }
