@@ -23,6 +23,13 @@ const text = (s: string, isError = false): CallToolResult => ({ content: [{ type
 const json = (v: unknown, isError = false) => text(JSON.stringify(v), isError)
 const fail = (e: unknown) => text(errorMessage(e), true)
 
+/** Keeps numbers as they are written: 1541815603606036481 would become 1541815603606036500, and 10.0 would become 10. */
+function exactNumbers(_key: string, value: unknown, context?: { source?: string }) {
+  const { rawJSON } = JSON as unknown as { rawJSON(text: string): unknown }
+  const source = context?.source
+  return typeof value === 'number' && source !== undefined && String(value) !== source ? rawJSON(source) : value
+}
+
 /** Drops what an agent does not need: MongoDB results carry the documents themselves instead of the flattened grid. */
 export function compact(results: Result[]) {
   return results.map((r) => {
@@ -32,7 +39,7 @@ export function compact(results: Result[]) {
     if (r.docs?.length) {
       out.docs = r.docs.map((d) => {
         try {
-          return JSON.parse(d)
+          return JSON.parse(d, exactNumbers)
         } catch {
           return d
         }

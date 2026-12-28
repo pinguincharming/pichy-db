@@ -7,7 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { describe, expect, it } from 'vitest'
 import { createApp, isLoopbackHost, tokenHeader } from '../src/app.ts'
-import { createMcpServer } from '../src/mcp.ts'
+import { compact, createMcpServer } from '../src/mcp.ts'
 
 function setup() {
   const store = new Store(mkdtempSync(join(tmpdir(), 'altivola-db-')))
@@ -109,6 +109,12 @@ describe('web server', () => {
 })
 
 describe('mcp', () => {
+  it('gives large numbers in documents as they are stored', () => {
+    const docs = ['{"_id":1541815603606036481,"price":10.0,"n":3,"in":{"x":[9007199254740993]}}']
+    const res = { columns: [], rows: [], affected: 0, truncated: false, ms: 1, docs }
+    expect(JSON.stringify(compact([res])[0]?.docs)).toBe(`[${docs[0]}]`)
+  })
+
   it('shares optional MCP titles and generated SQL titles with the UI through history', async () => {
     const { call, store, dbs } = setup()
     const sample = await call('/api/connections/sample', { method: 'POST' })

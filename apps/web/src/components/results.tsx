@@ -18,7 +18,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
 import { summarize } from '@/lib/analysis'
-import { api, type Conn, message, type Result } from '@/lib/api'
+import { api, type Cell, type Conn, message, type Result } from '@/lib/api'
 import { ask } from '@/lib/ask'
 import {
   asCSV,
@@ -348,6 +348,7 @@ function SmartValue({ text, type }: { text: string; type?: string }) {
 }
 
 const rowHeight = 36
+const toNumber = (v: Cell) => Number(String(v).replace(/^≈/, ''))
 
 function Grid({
   r,
@@ -403,7 +404,9 @@ function Grid({
       const y = r.rows[b]?.[col]
       if (x === null || x === undefined) return y == null ? 0 : 1
       if (y === null || y === undefined) return -1
-      const c = numeric ? Number(x) - Number(y) : cellText(x).localeCompare(cellText(y), undefined, { numeric: true })
+      const c = numeric
+        ? toNumber(x) - toNumber(y)
+        : cellText(x).localeCompare(cellText(y), undefined, { numeric: true })
       return dir * c
     })
   }, [r, sort, scales])

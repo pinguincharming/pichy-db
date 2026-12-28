@@ -1,7 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { Cell, Result } from '../src/lib/api.ts'
-import { asCSV, asJSON, barScale, displayNumber, replaceResult, rereadScript } from '../src/lib/grid.ts'
+import type { Cell, Conn, Result } from '../src/lib/api.ts'
+import {
+  asCSV,
+  asJSON,
+  barScale,
+  buildOps,
+  displayNumber,
+  emptyPending,
+  fieldTexts,
+  originalFor,
+  prettyJSON,
+  replaceResult,
+  rereadScript,
+  withChange,
+} from '../src/lib/grid.ts'
 
 function result(values: Cell[], name = 'orders', type = ''): Result {
   return { columns: [{ name, type }], rows: values.map((v) => [v]), affected: 0, truncated: false, ms: 0 }
@@ -166,4 +179,57 @@ test('reading a result again keeps the database the script picked and leaves out
     '-- look at staging\nuse staging\n;\nset search_path = app\n;\nselect * from users -- all',
   )
   assert.equal(rereadScript([result([])], 0), undefined)
+})
+
+test('MongoDB edits keep every digit of large numbers', () => {
+  const conn = { id: 'm', name: 'm', kind: 'mongo', url: '', readOnly: false } as Conn
+  const doc =
+    '{"_id":1541815603606036481,"note":"a, \\"b\\": {1}","item":{"ref":1541815603606036481,"price":10.0,"tags":[]}}'
+  const r: Result = {
+    ...result([]),
+    columns: [{ name: '_id' }, { name: 'note' }, { name: 'item' }],
+    rows: [['1541815603606036481', 'a', '{}']],
+    docs: [doc],
+    edit: { object: 'orders', key: ['_id'], columns: ['_id', 'note', 'item'] },
+  }
+  assert.deepEqual([...fieldTexts(doc).keys()], ['_id', 'note', 'item'])
+  assert.equal(originalFor(r, conn, { row: 0 }, 1).text, 'a, "b": {1}')
+  const text = originalFor(r, conn, { row: 0 }, 2).text
+  assert.equal(text, '{"ref":1541815603606036481,"price":10.0,"tags":[]}')
+  const pending = withChange(emptyPending(), r, conn, { row: 0 }, 2, text.replace('10.0', '11.0'), false)
+  assert.deepEqual(buildOps(r, conn, pending), [
+    {
+      op: 'update',
+      key: { _id: '1541815603606036481' },
+      values: { item: '{"ref":1541815603606036481,"price":11.0,"tags":[]}' },
+    },
+  ])
+  const strings = fieldTexts('{"_id":{"$oid":"65a1b2c3d4e5f60718293a4b"},"n":null,"":"x"}')
+  assert.equal(strings.get('_id'), '{"$oid":"65a1b2c3d4e5f60718293a4b"}')
+  assert.equal(strings.get(''), '"x"')
+})
+
+test('formatting JSON never changes a value', () => {
+  assert.equal(prettyJSON('1541815603606036481'), '1541815603606036481')
+  assert.equal(prettyJSON('1.10'), '1.10')
+  assert.equal(
+    prettyJSON('{"a":1.10,"b":[1541815603606036481,{}],"c":[],"d":{"e":"x, {y}"}}').replace(/\s+/g, ' '),
+    '{ "a": 1.10, "b": [ 1541815603606036481, {} ], "c": [], "d": { "e": "x, {y}" } }',
+  )
+  const value = { a: [1, { b: null }], 'c"d': 'e\\', f: {}, g: [[]], h: true }
+  assert.equal(prettyJSON(JSON.stringify(value)), JSON.stringify(value, null, 2))
+  assert.equal(prettyJSON('{not json'), '{not json')
+})
+
+test('Copy JSON keeps columns that share a name', () => {
+  const r: Result = {
+    ...result([]),
+    columns: [{ name: 'id' }, { name: 'id' }, { name: 'id_2' }, { name: 'id' }],
+    rows: [['1', '900', 'x', 'y']],
+  }
+  assert.deepEqual(JSON.parse(asJSON(r)), [{ id: '1', id_3: '900', id_2: 'x', id_4: 'y' }])
+})
+
+test('rounded numbers still count in sums', () => {
+  assert.equal(summarize(['≈12345678901234568', '1']).numbers, 2)
 })

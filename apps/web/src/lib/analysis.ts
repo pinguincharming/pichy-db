@@ -2,9 +2,10 @@ import type { Cell, Result } from './api'
 
 export function numeric(value: Cell | undefined) {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null
-  if (typeof value !== 'string' || value.length > 100 || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value))
-    return null
-  const n = Number(value)
+  if (typeof value !== 'string') return null
+  const text = value.replace(/^≈/, '') // a number that arrived rounded
+  if (text.length > 100 || !/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) return null
+  const n = Number(text)
   return Number.isFinite(n) ? n : null
 }
 

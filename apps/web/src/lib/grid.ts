@@ -31,12 +31,51 @@ export function cellText(v: Cell | undefined): string {
   return typeof v === 'string' ? v : JSON.stringify(v)
 }
 
+// Strings, punctuation, and everything else (numbers, true, null) of a JSON text.
+const jsonTokens = /"[^"\\]*(?:\\.[^"\\]*)*"|[{}[\],:]|[^\s"{}[\],:]+/g
+
+/** Indents a JSON object or array. Numbers stay as written: JSON.parse would round large ones and cut 1.10 to 1.1. */
 export function prettyJSON(s: string): string {
+  if (!/^\s*[{[]/.test(s)) return s
   try {
-    return JSON.stringify(JSON.parse(s), null, 2)
+    JSON.parse(s)
   } catch {
     return s
   }
+  const out: string[] = []
+  let depth = 0
+  let empty = false // right after an opening bracket
+  const line = () => out.push(`\n${'  '.repeat(depth)}`)
+  for (const [t] of s.matchAll(jsonTokens)) {
+    const closes = t === '}' || t === ']'
+    if (closes) depth--
+    if (closes ? !empty : empty) line()
+    out.push(t === ':' ? ': ' : t)
+    empty = t === '{' || t === '['
+    if (empty) depth++
+    if (t === ',') line()
+  }
+  return out.join('')
+}
+
+/** The top-level fields of a document with their values as JSON text, so large numbers keep every digit. */
+export function fieldTexts(doc: string): Map<string, string> {
+  const fields = new Map<string, string>()
+  let depth = 0
+  let key: string | undefined
+  let start = 0
+  for (const m of doc.matchAll(jsonTokens)) {
+    const t = m[0]
+    if (depth === 1 && key === undefined && t.startsWith('"')) key = JSON.parse(t) as string
+    else if (depth === 1 && t === ':') start = m.index + 1
+    else if (depth === 1 && (t === ',' || t === '}') && key !== undefined) {
+      fields.set(key, doc.slice(start, m.index).trim())
+      key = undefined
+    }
+    if (t === '{' || t === '[') depth++
+    if (t === '}' || t === ']') depth--
+  }
+  return fields
 }
 
 export function cellChange(p: Pending | undefined, ref: RowRef, ci: number): Change | undefined {
@@ -52,17 +91,11 @@ export function originalFor(r: Result, conn: Conn, ref: RowRef, ci: number): Ori
   if (isIns(ref)) return { text: '', isNull: true, kind: 'none' }
   const doc = conn.kind === 'mongo' ? r.docs?.[ref.row] : undefined
   if (doc !== undefined) {
-    let parsed: Record<string, unknown> = {}
-    try {
-      parsed = JSON.parse(doc)
-    } catch {
-      // keep empty
-    }
-    const v = parsed[r.columns[ci]?.name ?? '']
+    const v = fieldTexts(doc).get(r.columns[ci]?.name ?? '')
     if (v === undefined) return { text: '', isNull: true, kind: 'none' }
-    if (v === null) return { text: '', isNull: true, kind: 'null' }
-    if (typeof v === 'string') return { text: v, isNull: false, kind: 'string' }
-    return { text: JSON.stringify(v), isNull: false, kind: 'json' }
+    if (v === 'null') return { text: '', isNull: true, kind: 'null' }
+    if (v.startsWith('"')) return { text: JSON.parse(v), isNull: false, kind: 'string' }
+    return { text: v, isNull: false, kind: 'json' }
   }
   const v = r.rows[ref.row]?.[ci]
   const isNull = v === null || v === undefined
@@ -114,8 +147,7 @@ function rowKey(r: Result, conn: Conn, ri: number): Record<string, Cell> {
   for (const k of r.edit?.key ?? []) {
     const ci = r.edit?.columns.indexOf(k) ?? -1
     if (conn.kind === 'mongo') {
-      const doc = JSON.parse(r.docs?.[ri] ?? '{}')
-      key[k] = JSON.stringify(doc[r.columns[ci]?.name ?? ''])
+      key[k] = fieldTexts(r.docs?.[ri] ?? '{}').get(r.columns[ci]?.name ?? '') ?? null
     } else {
       key[k] = r.rows[ri]?.[ci] ?? null
     }
@@ -184,8 +216,16 @@ export function asCSV(r: Result): string {
 
 export function asJSON(r: Result): string {
   if (r.docs?.length) return `[\n${r.docs.map((d) => `  ${d}`).join(',\n')}\n]`
+  // Columns that share a name, as in a join, become id, id_2 and so on.
+  const names: string[] = []
+  for (const { name } of r.columns) {
+    let unique = name
+    for (let n = 2; names.includes(unique) || (n > 2 && r.columns.some((c) => c.name === unique)); n++)
+      unique = `${name}_${n}`
+    names.push(unique)
+  }
   return JSON.stringify(
-    r.rows.map((row) => Object.fromEntries(r.columns.map((c, i) => [c.name, row[i]]))),
+    r.rows.map((row) => Object.fromEntries(names.map((name, i) => [name, row[i]]))),
     null,
     2,
   )
