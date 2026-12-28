@@ -33,8 +33,9 @@ export interface Tx extends Queryer {
 /** One dedicated connection, so session state carries from one statement to the next. */
 export interface Session extends Queryer {
   /**
-   * Runs a statement that returns rows. It reads at most limit rows (0 means
-   * all), then stops the statement on the server instead of reading the rest.
+   * Runs a statement that returns rows. It keeps at most limit rows (0 means
+   * all), then stops the statement on the server instead of reading the rest,
+   * unless that would cut off a procedure or a write.
    * An aborted signal cancels the statement.
    */
   rows(stmt: string, limit: number, signal?: AbortSignal): Promise<Rows & { truncated: boolean }>

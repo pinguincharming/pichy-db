@@ -3,11 +3,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { MSSQLServerContainer, type StartedMSSQLServerContainer } from '@testcontainers/mssqlserver'
 import { MySqlContainer, type StartedMySqlContainer } from '@testcontainers/mysql'
+import { createConnection } from 'mysql2/promise'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { goDuration, mysqlConfig, mysqlTypeName, openMySQL } from '../src/drivers/mysql.ts'
 import { goFloat, groupTree, type Session, sqlText, timeText } from '../src/drivers/sqldb.ts'
 import { openSQLite, sqlitePath } from '../src/drivers/sqlite.ts'
-import { openSQLServer, sqlServerConfig } from '../src/drivers/sqlserver.ts'
+import { batchWrites, openSQLServer, sqlServerConfig } from '../src/drivers/sqlserver.ts'
 import { type Driver, ReadOnlyError, type Result } from '../src/types.ts'
 
 describe('mysqlConfig', () => {
@@ -503,6 +504,19 @@ describe('mysql only', () => {
     expect((await must('# all users\nselect id from users'))[0]?.rows).toHaveLength(3)
   })
 
+  it('finishes a procedure that returns more rows than the limit', async () => {
+    await must('create table closed (x int)')
+    const raw = await createConnection(url)
+    await raw.query(
+      "create procedure close_month() begin select a.table_name, repeat('x', 2000) from information_schema.columns a; insert into closed values (1); end",
+    )
+    await raw.end()
+    const r = (await must('call close_month()', d, 100))[0]
+    expect(r?.rows).toHaveLength(100)
+    expect(r?.truncated).toBe(true)
+    expect((await must('select count(*) from closed'))[0]?.rows).toEqual([['1']])
+  })
+
   it('keeps read-only on when a comment hides code', async () => {
     const ro = await openMySQL(url, true)
     try {
@@ -519,6 +533,15 @@ describe('mysql only', () => {
       await ro.close()
     }
   })
+})
+
+it('batchWrites', () => {
+  expect(batchWrites('select 1 from t inner merge join s on 1 = 1 option (merge union, hash join)')).toBe(false)
+  expect(batchWrites('select * into #a from t')).toBe(false)
+  expect(batchWrites('select * into a from t')).toBe(true)
+  expect(batchWrites('merge t using s on t.a = s.a when matched then delete;')).toBe(true)
+  expect(batchWrites('select a from t disable trigger x on t')).toBe(true)
+  expect(batchWrites("select '; delete from t', [drop] from t /* create */")).toBe(false)
 })
 
 describe.skipIf(process.env.SKIP_SQLSERVER === '1')('sqlserver only', () => {
@@ -545,6 +568,64 @@ describe.skipIf(process.env.SKIP_SQLSERVER === '1')('sqlserver only', () => {
     await d?.close()
     await container?.stop()
   }, 60_000)
+
+  it('finishes a procedure or script that returns more rows than the limit', async () => {
+    await must('create table closed (x int)')
+    await must(`create procedure close_month as
+      select a.object_id, replicate('x', 2000) r from sys.all_objects a cross join (select top 5 1 n from sys.all_objects) b
+      insert into closed values (1)`)
+    for (const [i, q] of [
+      'exec close_month',
+      "select a.object_id, replicate('x', 2000) r from sys.all_objects a\ninsert into closed values (2)",
+    ].entries()) {
+      const r = (await must(q, d, 100))[0]
+      expect(r?.rows).toHaveLength(100)
+      expect(r?.truncated).toBe(true)
+      expect((await must('select count(*) from closed'))[0]?.rows).toEqual([[String(i + 1)]])
+    }
+  })
+
+  it('stays read-only in a script without semicolons', async () => {
+    await must(`create table people (id int primary key, name varchar(50), [update] int);
+      insert into people values (1, 'ann', 1), (2, 'bob', 2)`)
+    const ro = await openSQLServer(url('prod'), true)
+    try {
+      for (const q of [
+        'delete from people',
+        "select * from people where id = 1\nupdate people set name = 'CHANGED'",
+        'with x as (select * from people) delete from x',
+        'select * into people_copy from people',
+        'select 1delete from people',
+        'select 1 begin tran commit',
+        "select 1 exec('delete from people')",
+      ]) {
+        expect((await ro.query('', q, 0)).at(-1)?.error, q).toBe('this connection is read-only')
+      }
+      for (const q of [
+        'select [update], "update", name as [delete] from people -- drop table people',
+        "/* insert */ select 'delete from people' as insert_note, updated = 1, @@trancount from people",
+        'with [merge] as (select * from people) select * from [merge] where name in (select name from people)',
+        'select p.name from people p inner merge join people q on q.id = p.id option (merge join)',
+        'select * from people for json path',
+        'select * into #copy from people\nselect count(*) from #copy',
+        'use staging\nselect db_name()',
+      ])
+        await must(q, ro)
+      // Several statements still share one session.
+      expect((await must('select * into #t from people; select count(*) from #t', ro)).at(-1)?.rows).toEqual([['2']])
+      const [plan] = await ro.explain('', 'select 1\ndelete from people', true)
+      expect(plan?.error).toBe('this connection is read-only')
+
+      // What the statement check does not see is undone by the server.
+      const eng = (ro as unknown as { eng: { session(): Promise<Session> } }).eng
+      const s = await eng.session()
+      await s.exec('delete from people')
+      await s.release()
+      expect((await must('select count(*) from people'))[0]?.rows).toEqual([['2']])
+    } finally {
+      await ro.close()
+    }
+  })
 
   it('creates a procedure with its whole body and runs none of it', async () => {
     await must('create table logs (id int); insert into logs values (1), (2), (3)')

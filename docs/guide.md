@@ -313,8 +313,10 @@ macOS, `~/.config` on Linux, `%AppData%` on Windows), for the desktop app and th
   call needs a random token issued per run and put in the page, which blocks other websites from calling the API
   (CSRF).
 - `pichy-db serve` refuses to listen on a non-loopback address.
-- The read-only flag sets `default_transaction_read_only` on Postgres, a read-only session on MySQL, read-only mode on
-  SQLite, and refuses writing statements on SQL Server, write methods on MongoDB and write commands on Redis. It guards
+- The read-only flag is enforced by the database where it can be: a read-only transaction on Postgres, a read-only
+  session on MySQL and read-only mode on SQLite. SQL Server has no such mode, so every run is rolled back at its end,
+  and a statement is refused when it holds a word that writes (write a column with such a name in brackets, as SQL
+  Server itself asks). Cloudflare D1, MongoDB and Redis refuse statements, methods and commands that write. It guards
   against mistakes; it is not a security boundary.
 
 ## Development

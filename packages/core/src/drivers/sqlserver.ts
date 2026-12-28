@@ -1,6 +1,6 @@
 import sql from 'mssql'
 import { dialects } from '../edit.ts'
-import { splitQualified, splitTSQL } from '../sqlsplit.ts'
+import { firstKeyword, splitQualified, splitTSQL, sqlTokens } from '../sqlsplit.ts'
 import { type Cell, type Column, type Driver, emptyResult, errorMessage, type Result, type TreeNode } from '../types.ts'
 import {
   column,
@@ -9,6 +9,7 @@ import {
   type Queryer,
   queryResult,
   queryStrings,
+  type Rows,
   type Session,
   SqlDB,
   type SqlEngine,
@@ -90,9 +91,9 @@ export function sqlServerConfig(raw: string): sql.config {
 }
 
 /**
- * Connects to SQL Server. readOnly is enforced by the statement check only:
- * SQL Server has no session switch for it. Use a login with read access for
- * a hard guarantee.
+ * Connects to SQL Server. It has no session switch for read-only, so every read-only run happens in a transaction
+ * that is rolled back, and statements with a word that writes are refused. Use a login with read access for a hard
+ * guarantee.
  */
 export async function openSQLServer(url: string, readOnly: boolean): Promise<Driver> {
   const pool = new sql.ConnectionPool(sqlServerConfig(url))
@@ -103,7 +104,7 @@ export async function openSQLServer(url: string, readOnly: boolean): Promise<Dri
     await pool.close().catch(() => {})
     throw e
   }
-  return new SqlDB(new SQLServerEngine(pool), readOnly)
+  return new SqlDB(new SQLServerEngine(pool, readOnly), readOnly)
 }
 
 /** What mssql tells about a result column. */
@@ -189,6 +190,31 @@ function inDatabase(q: Queryer, db: string): Queryer {
 
 const sum = (ns: number[] | undefined) => (ns ?? []).reduce((a, b) => a + b, 0)
 
+/**
+ * Words that change something or run other code. All are reserved in T-SQL, so a column with such a name has to be
+ * written in [brackets] or quotes and does not count. T-SQL needs no semicolons, so they can stand anywhere.
+ */
+const writeWords = new Set(
+  `insert update delete merge into exec execute create alter drop truncate grant revoke deny backup restore dbcc
+  kill shutdown reconfigure writetext updatetext trigger commit rollback save`.split(/\s+/),
+)
+
+/** Whether a batch holds more than reads. "merge join" is a hint, and "into #t" only fills a temp table. */
+export function batchWrites(stmt: string): boolean {
+  const tokens = [...sqlTokens(stmt, { brackets: true })]
+  return tokens.some((t, i) => {
+    if (t.kind !== 'word' || !writeWords.has(t.text)) return false
+    const next = tokens[i + 1]
+    if (t.text === 'merge') return next?.text !== 'join' && next?.text !== 'union'
+    if (t.text === 'into') return !(next?.kind === 'word' && next.text.startsWith('#'))
+    return true
+  })
+}
+
+/** Errors of a linked server that cannot take part in a transaction (no MSDTC). */
+const noDistributedTx = new Set([7390, 7391, 7395, 8501, 8522])
+const errorNumber = (e: unknown) => (e as { number?: number } | undefined)?.number ?? 0
+
 /** A tedious connection, as far as this file uses it. */
 type TdsConnection = { reset(cb: (err?: Error) => void): void; close(): void }
 
@@ -197,12 +223,19 @@ class SQLServerEngine implements SqlEngine {
   readonly syntax = { brackets: true }
   readonly pool: Queryer
 
-  constructor(private p: sql.ConnectionPool) {
+  constructor(
+    private p: sql.ConnectionPool,
+    private readOnly = false,
+  ) {
     this.pool = queryer(p)
   }
 
   split(script: string): string[] {
     return splitTSQL(script)
+  }
+
+  writes(stmt: string): boolean {
+    return batchWrites(stmt)
   }
 
   close(): Promise<void> {
@@ -242,6 +275,21 @@ class SQLServerEngine implements SqlEngine {
 
   async session(): Promise<Session> {
     const { parent, done } = await this.pin()
+    const plain = (stmt: string) => request(parent).batch(stmt)
+    // What the statement check missed is undone at the end of the run.
+    let undo = this.readOnly
+    if (undo) await plain('begin transaction')
+    const guarded = async <T>(run: () => Promise<T>): Promise<T> => {
+      try {
+        return await run()
+      } catch (e) {
+        if (!undo || !noDistributedTx.has(errorNumber(e))) throw e
+        // Without MSDTC a linked server can only be read outside of a transaction. The statement check still holds.
+        undo = false
+        await plain('if @@trancount > 0 rollback transaction')
+        return run()
+      }
+    }
     const cancelOn = (r: sql.Request, signal?: AbortSignal) => {
       const cancel = () => r.cancel()
       signal?.addEventListener('abort', cancel, { once: true })
@@ -249,51 +297,60 @@ class SQLServerEngine implements SqlEngine {
     }
     return {
       ...queryer(parent),
-      exec: async (stmt, signal) => {
-        const r = request(parent)
-        const off = cancelOn(r, signal)
-        try {
-          return sum((await r.batch(stmt)).rowsAffected)
-        } finally {
-          off()
-        }
-      },
-      rows: (stmt, limit, signal) =>
-        new Promise((resolve, reject) => {
+      exec: (stmt, signal) =>
+        guarded(async () => {
           const r = request(parent)
-          r.stream = true
           const off = cancelOn(r, signal)
-          let sets = 0
-          let meta: ColumnMeta[] = []
-          const rows: Cell[][] = []
-          let truncated = false
-          let failed: unknown
-          r.on('recordset', (cols: ColumnMeta[]) => {
-            if (sets++ === 0) meta = cols
-          })
-          r.on('row', (row: unknown) => {
-            // Only the first result set is read, as in Go.
-            if (sets !== 1 || truncated) return
-            if (limit > 0 && rows.length >= limit) {
-              // Reading a big table to the end can take minutes: cancel the statement instead.
-              truncated = true
-              r.cancel()
-              return
-            }
-            rows.push(toRows(meta, [row])[0] ?? [])
-          })
-          r.on('error', (e: unknown) => {
-            failed ??= e
-          })
-          r.on('done', () => {
+          try {
+            return sum((await r.batch(stmt)).rowsAffected)
+          } finally {
             off()
-            const canceledByUs = truncated && (failed as { code?: string } | undefined)?.code === 'ECANCEL'
-            if (failed && !canceledByUs) reject(failed)
-            else resolve({ columns: columnsOf(meta), rows, truncated })
-          })
-          r.batch(stmt)
+          }
         }),
-      release: done,
+      rows: (stmt, limit, signal) => {
+        // Stopping a procedure or a script that writes would leave it half done.
+        const toTheEnd = batchWrites(stmt) || firstKeyword(stmt, this.syntax).startsWith('sp_')
+        const read = () =>
+          new Promise<Rows & { truncated: boolean }>((resolve, reject) => {
+            const r = request(parent)
+            r.stream = true
+            const off = cancelOn(r, signal)
+            let sets = 0
+            let meta: ColumnMeta[] = []
+            const rows: Cell[][] = []
+            let truncated = false
+            let failed: unknown
+            r.on('recordset', (cols: ColumnMeta[]) => {
+              if (sets++ === 0) meta = cols
+            })
+            r.on('row', (row: unknown) => {
+              // Only the first result set is read, as in Go.
+              if (sets !== 1 || truncated) return
+              if (limit > 0 && rows.length >= limit) {
+                // Reading a big table to the end can take minutes: cancel the statement instead.
+                truncated = true
+                if (!toTheEnd) r.cancel()
+                return
+              }
+              rows.push(toRows(meta, [row])[0] ?? [])
+            })
+            r.on('error', (e: unknown) => {
+              failed ??= e
+            })
+            r.on('done', () => {
+              off()
+              const canceledByUs = truncated && (failed as { code?: string } | undefined)?.code === 'ECANCEL'
+              if (failed && !canceledByUs) reject(failed)
+              else resolve({ columns: columnsOf(meta), rows, truncated })
+            })
+            r.batch(stmt)
+          })
+        return guarded(read)
+      },
+      release: async () => {
+        if (undo) await plain('if @@trancount > 0 rollback transaction').catch(() => {})
+        await done()
+      },
     }
   }
 

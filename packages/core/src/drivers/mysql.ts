@@ -6,7 +6,7 @@ import mysql, {
   type QueryError,
 } from 'mysql2'
 import { dialects } from '../edit.ts'
-import { splitQualified, splitSQL, startsWithHiddenCode } from '../sqlsplit.ts'
+import { firstKeyword, splitQualified, splitSQL, startsWithHiddenCode } from '../sqlsplit.ts'
 import { type Cell, type Column, type Driver, emptyResult, errorMessage, type Result, type TreeNode } from '../types.ts'
 import {
   column,
@@ -369,7 +369,8 @@ class MySQLEngine implements SqlEngine {
                 if (limit > 0 && rows.length >= limit) {
                   // Reading a big table to the end can take minutes: stop the query instead.
                   truncated = true
-                  kill()
+                  // Stopping a procedure would leave its work half done.
+                  if (firstKeyword(stmt, this.syntax) !== 'call') kill()
                   return
                 }
                 rows.push(toRows(columns, [row])[0] ?? [])
