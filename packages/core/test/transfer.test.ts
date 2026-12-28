@@ -2,7 +2,7 @@
 // come from the database container: small scripts on PATH run them there, so
 // the machine needs no client tools.
 
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql'
@@ -152,6 +152,33 @@ describe('postgres transfer', () => {
     await sql('dst', 'drop table "order items"')
     await restoreDatabase(conn('dst'), data, path, log).catch(() => {})
     expect(await count('dst', '"order"')).toBe(9)
+  }, 30_000)
+
+  it('imports a SQL file but refuses its psql commands', async () => {
+    const path = join(dir, 'sample.sql')
+    const pwned = join(dir, 'pwned')
+    const text = String.raw`\restrict abc
+create table plain (id int, t text);
+copy plain from stdin;
+1\tit's \\ fine
+\.
+\unrestrict abc
+`
+    writeFileSync(path, text.replace('\\t', '\t'))
+    expect(await restoreDatabase(conn('dst'), { mode: 'all' }, path, log)).toEqual({ warnings: [] })
+    expect(await sql('dst', 'select id, t from plain')).toEqual([['1', "it's \\ fine"]])
+
+    writeFileSync(path, `create table never (i int);\n\\! touch ${pwned}\n`)
+    await expect(restoreDatabase(conn('dst'), { mode: 'all' }, path, log)).rejects.toThrow('line 2')
+    expect((await sql('dst', "select to_regclass('never') is null"))[0]).toEqual(['true'])
+
+    // Spelled so that the check does not see it: psql itself refuses it.
+    writeFileSync(
+      path,
+      `select set_config('standard_conforming' || '_strings', 'off', false);\nselect '\\'' \\! touch ${pwned}\n -- '`,
+    )
+    await restoreDatabase(conn('dst'), { mode: 'all' }, path, log).catch(() => {})
+    expect(existsSync(pwned)).toBe(false)
   }, 30_000)
 
   it('stops when pg_restore gives up early', async () => {

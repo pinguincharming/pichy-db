@@ -217,7 +217,7 @@ Pick a Postgres or MongoDB connection and click **Dump / Import…**:
 - **Dump to file** downloads the database into your browser's download folder: a pg_dump custom-format `.dump` for
   Postgres (`pg_restore` reads it too), a `.mongo.gz` for MongoDB.
 - **Import file** loads such a file into the selected connection. For Postgres a plain `.sql` file works too; it runs
-  as it is.
+  as it is. A file with `psql` commands that can run programs or read other files, such as `\!` or `\i`, is refused.
 - **Copy to connection** copies straight into another connection of the same kind, for example from the shared dev
   database into the one on your machine.
 
