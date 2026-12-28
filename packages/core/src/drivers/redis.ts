@@ -66,7 +66,7 @@ export async function openRedis(url: string, readOnly: boolean): Promise<Driver>
   return d
 }
 
-/** Commands refused on a read-only connection. */
+/** Commands refused on a read-only connection. The server is asked about the rest, where it answers. */
 const writes = new Set(
   `set setnx setex psetex mset msetnx getset getdel getex append incr incrby incrbyfloat
   decr decrby setrange del unlink expire expireat pexpire pexpireat persist rename renamenx move copy restore
@@ -75,16 +75,35 @@ const writes = new Set(
   zadd zincrby zrem zremrangebyrank zremrangebyscore zremrangebylex zpopmin zpopmax bzpopmin bzpopmax zmpop bzmpop
   zunionstore zinterstore zdiffstore zrangestore
   hset hsetnx hmset hdel hincrby hincrbyfloat hexpire hpexpire hpersist hgetdel hgetex hsetex
-  xadd xdel xtrim xgroup xack xclaim xautoclaim xsetid
-  pfadd pfmerge geoadd georadius georadiusbymember geosearchstore setbit bitop bitfield
+  xadd xdel xtrim xgroup xack xclaim xautoclaim xsetid xreadgroup xackdel xdelex xcfgset
+  delex msetex hexpireat hpexpireat vadd vrem vsetattr
+  pfadd pfmerge geoadd geosearchstore setbit bitop bitfield
   json.set json.del json.forget json.arrappend json.arrinsert json.arrpop json.arrtrim json.clear
   json.merge json.mset json.numincrby json.strappend json.toggle
-  flushdb flushall swapdb eval evalsha eval_ro fcall function script config shutdown save bgsave bgrewriteaof
+  flushdb flushall swapdb eval evalsha fcall shutdown save bgsave bgrewriteaof failover
   replicaof slaveof debug migrate publish spublish`
     .split(/\s+/)
     .filter(Boolean),
 )
-writes.delete('eval_ro')
+
+/** These write only when they are told where to store the result. */
+const storing = new Set(['sort', 'georadius', 'georadiusbymember'])
+
+/** Groups of commands about the server itself, with the ones that only read. */
+const serverReads: Record<string, string[]> = {
+  acl: ['whoami', 'list', 'users', 'getuser', 'cat', 'log', 'dryrun', 'genpass'],
+  client: 'list info id getname getredir trackinginfo setname setinfo no-touch caching tracking'.split(' '),
+  cluster: `info nodes slots shards links myid myshardid keyslot countkeysinslot getkeysinslot replicas slaves
+    count-failure-reports slot-stats`.split(/\s+/),
+  config: ['get'],
+  function: ['list', 'stats', 'dump'],
+  latency: ['latest', 'history', 'graph', 'doctor', 'histogram'],
+  module: ['list'],
+  script: ['exists'],
+  slowlog: ['get', 'len'],
+}
+/** Commands the server marks admin that only read. */
+const adminReads = new Set(['role', 'lastsave'])
 
 const unsupported: Record<string, string> = {
   subscribe: 'subscribing',
@@ -107,6 +126,9 @@ class RedisDriver implements Driver {
   private spare = new Map<number, Client[]>()
   /** Query connections in use, so close() can stop them. */
   private busy = new Set<Client>()
+
+  /** What the server says about a command: its flags and those of its subcommands, or null when it has no such command. */
+  private commands = new Map<string, Promise<Map<string, string[]> | null>>()
 
   constructor(
     private url: string,
@@ -324,6 +346,47 @@ class RedisDriver implements Driver {
     }
   }
 
+  private commandFlags(conn: Client, name: string): Promise<Map<string, string[]> | null> {
+    let flags = this.commands.get(name)
+    if (!flags) {
+      flags = send(conn, ['COMMAND', 'INFO', name]).then((reply) => {
+        const entry = Array.isArray(reply) ? reply[0] : null
+        if (!Array.isArray(entry)) return null
+        const all = new Map<string, string[]>()
+        for (const e of [entry, ...(Array.isArray(entry[9]) ? entry[9] : [])]) {
+          if (Array.isArray(e)) all.set(String(e[0]).toLowerCase(), Array.isArray(e[2]) ? e[2].map(String) : [])
+        }
+        return all
+      })
+      this.commands.set(name, flags)
+    }
+    return flags
+  }
+
+  /** Why a command may not run on a read-only connection, if so. */
+  private async refusal(conn: Client, args: string[]): Promise<string | undefined> {
+    const readOnly = new ReadOnlyError().message
+    const [name = '', sub = '', ...rest] = args.map((a) => a.toLowerCase())
+    if (storing.has(name)) return rest.some((a) => a === 'store' || a === 'storedist') ? readOnly : undefined
+    if (writes.has(name)) return readOnly
+    const reads = serverReads[name]
+    if (reads) {
+      const allowed =
+        sub === 'help' || (reads.includes(sub) && !(name === 'acl' && sub === 'log' && rest[0] === 'reset'))
+      return allowed ? undefined : readOnly
+    }
+    if (adminReads.has(name)) return undefined
+    let known: Map<string, string[]> | null
+    try {
+      known = await this.commandFlags(conn, name)
+    } catch {
+      return undefined // this user may not ask, so the lists above have to do
+    }
+    if (!known) return `this server does not know ${name}, so it does not run on a read-only connection`
+    const flags = known.get(`${name}|${sub}`) ?? known.get(name) ?? []
+    return flags.includes('write') || flags.includes('admin') ? readOnly : undefined
+  }
+
   private async runLine(conn: Client, line: string, limit: number, dirty: () => void): Promise<Result> {
     const res = emptyResult({ statement: line })
     const start = performance.now()
@@ -341,9 +404,12 @@ class RedisDriver implements Driver {
         res.error = `${what} is not supported here`
         return res
       }
-      if (this.readOnly && writes.has(name)) {
-        res.error = new ReadOnlyError().message
-        return res
+      if (this.readOnly) {
+        const refused = await this.refusal(conn, args)
+        if (refused) {
+          res.error = refused
+          return res
+        }
       }
       if (connState.has(name)) dirty()
       let v: Reply

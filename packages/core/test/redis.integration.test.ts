@@ -259,6 +259,95 @@ describe('read-only', () => {
     }
     expect((await run(r, '1', 'exists greeting'))[0]?.rows).toEqual([['1']])
   })
+
+  it('refuses every command the server says writes, and no ordinary read', async () => {
+    await run(
+      r,
+      '7',
+      `rpush l 3 1 2
+      set victim important
+      hset h a 1 b 2
+      xadd jobs * job pay-1
+      xgroup create jobs workers 0
+      geoadd geo 106.8 -6.2 jkt`,
+    )
+    const ro = await openRedis(`${url.replace(/\/0$/, '')}/7`, true)
+    const error = async (q: string) => (await ro.query('7', q, 0)).at(-1)?.error
+    try {
+      for (const q of [
+        'SORT l STORE victim',
+        'georadius geo 106 -6 100 km store victim',
+        'HEXPIREAT h 1 FIELDS 1 a',
+        'XREADGROUP GROUP workers me COUNT 1 STREAMS jobs >',
+        'ACL SETUSER intruder on nopass ~* +@all',
+        'ACL LOG RESET',
+        'CLIENT KILL TYPE normal',
+        'CONFIG SET maxmemory 1',
+        'SCRIPT FLUSH',
+        'FUNCTION FLUSH',
+        'SLOWLOG RESET',
+        'SET victim x',
+      ]) {
+        expect(await error(q), q).toBe('this connection is read-only')
+      }
+      expect(await error('NOSUCH a')).toMatch(/does not know nosuch/)
+      // Whatever the server has and marks as writing, modules included.
+      const all = (await run(r, '7', 'command'))[0]?.rows.map(
+        (row) => JSON.parse(String(row[1])) as [string, number, string[]],
+      )
+      const writing = (all ?? []).filter(
+        (c) => c[2].includes('write') && !['sort', 'georadius', 'georadiusbymember'].includes(c[0]),
+      )
+      expect(writing.length).toBeGreaterThan(150)
+      const passed: string[] = []
+      for (const [name] of writing)
+        if ((await error(`${name} no-key`)) !== 'this connection is read-only') passed.push(name)
+      expect(passed).toEqual([])
+      for (const q of [
+        'SORT l DESC',
+        'georadius geo 106 -6 100 km',
+        'HGETALL h',
+        'XRANGE jobs - +',
+        'XINFO GROUPS jobs',
+        'CONFIG GET maxmemory',
+        'CLIENT LIST',
+        'CLIENT ID',
+        'SLOWLOG GET 5',
+        'ACL WHOAMI',
+        'MEMORY USAGE l',
+        'OBJECT ENCODING l',
+        'INFO server',
+        'DBSIZE',
+        'TTL victim',
+        'SCAN 0',
+        'PFCOUNT nokey',
+        'LATENCY LATEST',
+        'ROLE',
+        'JSON.GET nokey',
+        'COMMAND COUNT',
+      ]) {
+        expect(await error(q), q).toBeUndefined()
+      }
+      expect((await run(r, '7', 'get victim'))[0]?.rows).toEqual([['important']])
+    } finally {
+      await ro.close()
+      await run(r, '7', 'flushdb')
+    }
+  }, 30_000)
+
+  it('falls back to its own list for a user who may not run COMMAND', async () => {
+    await run(r, '1', 'ACL SETUSER tight on >pw ~* +@all -command')
+    const u = new URL(url)
+    u.username = 'tight'
+    u.password = 'pw'
+    const ro = await openRedis(u.toString(), true)
+    try {
+      expect((await ro.query('1', 'get greeting', 0))[0]?.rows).toEqual([['hello world']])
+      expect((await ro.query('1', 'hexpireat h 1 fields 1 a', 0))[0]?.error).toBe('this connection is read-only')
+    } finally {
+      await ro.close()
+    }
+  })
 })
 
 describe('openRedis', () => {
