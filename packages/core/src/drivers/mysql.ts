@@ -5,11 +5,12 @@ import mysql, {
   type PoolOptions,
   type QueryError,
 } from 'mysql2'
-import { dialects } from '../edit.ts'
+import { dialects, type SqlArg } from '../edit.ts'
 import { firstKeyword, splitQualified, splitSQL, startsWithHiddenCode } from '../sqlsplit.ts'
 import { type Cell, type Column, type Driver, emptyResult, errorMessage, type Result, type TreeNode } from '../types.ts'
 import {
   column,
+  columnTypes,
   groupTree,
   type Queryer,
   queryResult,
@@ -19,6 +20,7 @@ import {
   SqlDB,
   type SqlEngine,
   sqlText,
+  strictBinaryArg,
   type TableRef,
   type TreeRow,
   type Tx,
@@ -202,8 +204,14 @@ export function mysqlTypeName(f: Pick<FieldPacket, 'columnType' | 'characterSet'
 
 const columnsOf = (fields: FieldPacket[] | undefined) => (fields ?? []).map((f) => column(f.name, mysqlTypeName(f)))
 
+/** BIT(n) arrives as bytes and is shown as the number it is. */
+const cellText = (type: string, v: unknown): Cell =>
+  type === 'bit' && v instanceof Uint8Array
+    ? BigInt(`0x${Buffer.from(v).toString('hex') || '0'}`).toString()
+    : sqlText(type, v)
+
 const toRows = (columns: Column[], rows: unknown[][]): Cell[][] =>
-  rows.map((row) => row.map((v, i) => sqlText(columns[i]?.type ?? '', v)))
+  rows.map((row) => row.map((v, i) => cellText(columns[i]?.type ?? '', v)))
 
 /** Runs a query with parameters on conn and reads every row of its first result set. */
 function all(conn: PoolConnection, sql: string, args: Cell[] = []): Promise<Rows> {
@@ -217,7 +225,7 @@ function all(conn: PoolConnection, sql: string, args: Cell[] = []): Promise<Rows
 }
 
 /** Runs a statement on conn and returns the rows it changed, and whether a transaction is open after it. */
-function execStatus(conn: PoolConnection, sql: string, args: Cell[] = []): Promise<{ n: number; inTx: boolean }> {
+function execStatus(conn: PoolConnection, sql: string, args: SqlArg[] = []): Promise<{ n: number; inTx: boolean }> {
   return new Promise((resolve, reject) => {
     conn.query({ sql, values: args }, (err, res) => {
       if (err) return reject(err)
@@ -228,7 +236,7 @@ function execStatus(conn: PoolConnection, sql: string, args: Cell[] = []): Promi
 }
 
 /** Runs a statement on conn and returns the rows it changed. */
-const exec = async (conn: PoolConnection, sql: string, args: Cell[] = []) => (await execStatus(conn, sql, args)).n
+const exec = async (conn: PoolConnection, sql: string, args: SqlArg[] = []) => (await execStatus(conn, sql, args)).n
 
 /**
  * Connects to MySQL or MariaDB. readOnly makes every session's transactions
@@ -278,6 +286,12 @@ class MySQLEngine implements SqlEngine {
 
   split(script: string): string[] {
     return splitSQL(script, this.syntax)
+  }
+
+  arg(type: string, text: string): SqlArg {
+    // MySQL takes the text '1' for a BIT column as the byte 0x31.
+    if (type === 'bit' && /^\d+$/.test(text)) return BigInt(text)
+    return strictBinaryArg(type, text)
   }
 
   /** The server refuses writes itself; a hidden first word could switch that off. */
@@ -486,6 +500,11 @@ class MySQLEngine implements SqlEngine {
         q,
         `select column_name from information_schema.columns
         where table_schema = ? and table_name = ? order by ordinal_position`,
+        [schema, name],
+      ),
+      types: await columnTypes(
+        q,
+        'select column_name, data_type from information_schema.columns where table_schema = ? and table_name = ?',
         [schema, name],
       ),
       pk: await queryStrings(

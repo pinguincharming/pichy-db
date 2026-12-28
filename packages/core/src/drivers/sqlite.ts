@@ -1,11 +1,13 @@
 import { statSync } from 'node:fs'
 import { DatabaseSync, type SQLInputValue, type StatementSync } from 'node:sqlite'
-import { dialects } from '../edit.ts'
+import { dialects, type SqlArg } from '../edit.ts'
 import { splitQualified, splitSQL } from '../sqlsplit.ts'
 import type { Cell, Driver, Result, TreeNode } from '../types.ts'
 import { emptyResult, errorMessage } from '../types.ts'
 import {
+  binaryArg,
   column,
+  columnTypes,
   goFloat,
   groupTree,
   type Queryer,
@@ -113,7 +115,7 @@ function readRows(st: StatementSync, args: Cell[], limit: number): Rows & { trun
   return { columns, rows, truncated }
 }
 
-const sqliteArg = (v: Cell): SQLInputValue => (typeof v === 'boolean' ? (v ? 1 : 0) : v)
+const sqliteArg = (v: SqlArg): SQLInputValue => (typeof v === 'boolean' ? (v ? 1 : 0) : v)
 
 /**
  * SQLite is in-process and node:sqlite is synchronous, so the whole driver
@@ -131,6 +133,11 @@ class SQLiteEngine implements SqlEngine {
 
   split(script: string): string[] {
     return splitSQL(script, this.syntax)
+  }
+
+  /** A BLOB column may hold text too, so only 0x hex means bytes. */
+  arg(type: string, text: string): SqlArg {
+    return binaryArg(type.replace(/\(.*/, '').trim(), text) ?? text
   }
 
   async close() {
@@ -207,6 +214,7 @@ class SQLiteEngine implements SqlEngine {
         isTable: row[1] === 'table',
         object: `${qt(s)}.${qt(real)}`,
         cols: await queryStrings(q, 'select name from pragma_table_info(?, ?) order by cid', [real, s]),
+        types: await columnTypes(q, 'select name, type from pragma_table_info(?, ?)', [real, s]),
         pk: await queryStrings(q, 'select name from pragma_table_info(?, ?) where pk > 0 order by pk', [real, s]),
       }
     }

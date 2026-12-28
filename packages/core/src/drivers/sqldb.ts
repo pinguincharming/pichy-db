@@ -1,7 +1,15 @@
 // The driver for SQL databases other than Postgres (MySQL/MariaDB, SQLite,
 // SQL Server). What differs between them lives in a SqlEngine.
 
-import { buildEdit, checkAffected, editInfoFor, editSummary, type SqlDialect, singleTableSelect } from '../edit.ts'
+import {
+  buildEdit,
+  checkAffected,
+  editInfoFor,
+  editSummary,
+  type SqlArg,
+  type SqlDialect,
+  singleTableSelect,
+} from '../edit.ts'
 import { firstKeyword, type SplitOptions } from '../sqlsplit.ts'
 import {
   type Cell,
@@ -16,7 +24,12 @@ import {
 } from '../types.ts'
 
 /** Rows read as text. */
-export type Rows = { columns: Column[]; rows: Cell[][] }
+export type Rows = {
+  columns: Column[]
+  rows: Cell[][]
+  /** Indexes of the columns with a number that arrived rounded, shown with a leading ≈. */
+  rounded?: number[]
+}
 
 /** Something catalog queries can run on: the pool, a session or a transaction. */
 export interface Queryer {
@@ -27,7 +40,7 @@ export interface Queryer {
 /** An open transaction. */
 export interface Tx extends Queryer {
   /** Runs a statement with parameters and returns the number of rows it changed. */
-  exec(sql: string, args: Cell[]): Promise<number>
+  exec(sql: string, args: SqlArg[]): Promise<number>
 }
 
 /** One dedicated connection, so session state carries from one statement to the next. */
@@ -55,6 +68,8 @@ export type TableRef = {
   isTable: boolean
   cols: string[]
   pk: string[]
+  /** The type of each column in lower case, where the engine needs it to write one. */
+  types?: Record<string, string>
 }
 
 /** The parts of a SQL driver that depend on the database. */
@@ -65,6 +80,8 @@ export interface SqlEngine {
   readonly syntax: SplitOptions
   /** Turns a script into statements. */
   split(script: string): string[]
+  /** Turns the text the grid shows for a column of this type into what the database stores. */
+  arg?(type: string, text: string): SqlArg
   /** Whether a statement that starts like a read may still write. Checked on read-only connections. */
   writes?(stmt: string): boolean
   tree(): Promise<TreeNode[]>
@@ -187,7 +204,12 @@ export class SqlDB implements Driver {
         r.rows = got.rows
         r.truncated = got.truncated
         r.message = `${r.rows.length} rows`
-        await this.markEditable(session, stmt, r)
+        const rounded = got.rounded ?? []
+        if (rounded.length) {
+          const names = rounded.map((i) => r.columns[i]?.name).join(', ')
+          r.warning = `numbers with ≈ are rounded (${names}), cast them to text to see every digit`
+        }
+        await this.markEditable(session, stmt, r, rounded)
       } else {
         const n = await session.exec(stmt, signal)
         r.affected = n
@@ -204,7 +226,7 @@ export class SqlDB implements Driver {
   }
 
   /** Sets r.edit when stmt is a plain select from one table that has a primary key. */
-  private async markEditable(q: Queryer, stmt: string, r: Result) {
+  private async markEditable(q: Queryer, stmt: string, r: Result, rounded: number[]) {
     if (this.readOnly || !r.columns.length) return
     const table = singleTableSelect(stmt)
     if (!table) return
@@ -216,7 +238,11 @@ export class SqlDB implements Driver {
     }
     if (!ref.isTable) return
     const edit = editInfoFor(ref.object, '', r.columns, ref.cols, ref.pk)
-    if (edit) r.edit = edit
+    if (!edit) return
+    // A rounded key would find another row, and a rounded value would be saved as it is shown.
+    if (rounded.some((i) => edit.key.includes(edit.columns[i] ?? ''))) return
+    for (const i of rounded) edit.columns[i] = ''
+    r.edit = edit
   }
 
   async explain(_database: string, q: string, analyze: boolean, signal?: AbortSignal): Promise<Result[]> {
@@ -243,11 +269,22 @@ export class SqlDB implements Driver {
     const total = await this.eng.transaction(async (tx) => {
       const ref = await this.eng.resolve(tx, c.object)
       if (!ref.isTable) throw new Error(`${c.object} is not a table`)
+      const bind = (m: Record<string, Cell> = {}): Record<string, SqlArg> =>
+        Object.fromEntries(
+          Object.entries(m).map(([col, v]) => {
+            const type = ref.types?.[col]
+            return [col, type !== undefined && typeof v === 'string' && this.eng.arg ? this.eng.arg(type, v) : v]
+          }),
+        )
       let sum = 0
       for (const [i, op] of c.ops.entries()) {
-        let edit: { sql: string; args: Cell[] }
+        let edit: { sql: string; args: SqlArg[] }
         try {
-          edit = buildEdit(this.eng.dialect, ref.object, op)
+          edit = buildEdit<SqlArg>(this.eng.dialect, ref.object, {
+            op: op.op,
+            key: bind(op.key),
+            values: bind(op.values),
+          })
         } catch (e) {
           throw new Error(`change ${i + 1}: ${errorMessage(e)}`)
         }
@@ -314,6 +351,24 @@ const binaryTypes = [
   'rowversion',
   'geometry',
 ]
+
+/** The bytes behind 0x hex for a binary column. Any other text is not bytes and gives undefined. */
+export function binaryArg(type: string, text: string): Uint8Array | undefined {
+  return binaryTypes.includes(type) && /^0x(?:[\da-f]{2})*$/i.test(text) ? Buffer.from(text.slice(2), 'hex') : undefined
+}
+
+/** Like binaryArg, for databases that would store other text byte by byte. */
+export function strictBinaryArg(type: string, text: string): SqlArg {
+  const bytes = binaryArg(type, text)
+  if (!bytes && binaryTypes.includes(type)) throw new Error('write a binary value as hex, e.g. 0x00FF')
+  return bytes ?? text
+}
+
+/** Runs a query for (column name, type) rows. */
+export async function columnTypes(q: Queryer, sql: string, args: Cell[]): Promise<Record<string, string>> {
+  const { rows } = await q.all(sql, args)
+  return Object.fromEntries(rows.map(([name, type]) => [String(name), String(type ?? '').toLowerCase()]))
+}
 
 const utf8 = new TextDecoder('utf-8', { fatal: true })
 

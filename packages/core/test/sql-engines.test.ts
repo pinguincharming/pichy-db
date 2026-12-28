@@ -512,6 +512,22 @@ describe('mysql only', () => {
     await container?.stop()
   }, 60_000)
 
+  it('shows BIT as a number and edits binary values as bytes', async () => {
+    await must(`create table bin (id binary(16) primary key, data blob, f bit(1), b bit(8), big bit(64));
+      insert into bin values (uuid_to_bin('11111111-2222-3333-4444-555555555555'), 0xDEADBEEF, 1, 65, 18446744073709551615)`)
+    const read = async () => (await must('select * from bin'))[0]
+    const r = await read()
+    const id = '0x11111111222233334444555555555555'
+    expect(r?.rows).toEqual([[id, '0xDEADBEEF', '1', '65', '18446744073709551615']])
+    const save = (values: Record<string, string>) =>
+      d.apply?.('', { object: r?.edit?.object ?? '', ops: [{ op: 'update', key: { id }, values }] })
+    await save({ data: '0xDEADBEEE', f: '0', b: '7' })
+    expect((await read())?.rows).toEqual([[id, '0xDEADBEEE', '0', '7', '18446744073709551615']])
+    expect((await must('select length(data) from bin'))[0]?.rows).toEqual([['4']])
+    await expect(save({ data: 'hello' })).rejects.toThrow('as hex')
+    expect((await read())?.rows[0]?.[1]).toBe('0xDEADBEEE')
+  })
+
   it('undoes a transaction left open and starts every run with a fresh session', async () => {
     const left = await must('start transaction; delete from users where id = 3')
     expect(left[1]?.message).toBe('1 rows affected (open transaction rolled back at the end of the run)')
@@ -622,6 +638,27 @@ describe.skipIf(process.env.SKIP_SQLSERVER === '1')('sqlserver only', () => {
     await d?.close()
     await container?.stop()
   }, 60_000)
+
+  it('marks decimals that arrive rounded and does not edit by them', async () => {
+    await must(`create table amounts (id int primary key, amount decimal(38,10), m money, bin varbinary(8));
+      insert into amounts values (1, 12345678901234567.8912345678, 922337203685477.5807, 0xDEAD), (2, 12345.5, 0.1, null);
+      create table by_amount (amount decimal(38, 4) primary key, v int); insert into by_amount values (9007199254740993, 1)`)
+    const r = (await must('select * from amounts order by id'))[0]
+    expect(r?.rows).toEqual([
+      ['1', '≈12345678901234568', '≈922337203685477.6', '0xDEAD'],
+      ['2', '12345.5000000000', '0.1000', null],
+    ])
+    expect(r?.warning).toBe('numbers with ≈ are rounded (amount, m), cast them to text to see every digit')
+    expect(r?.edit?.columns).toEqual(['id', '', '', 'bin'])
+    expect((await must('select * from amounts where id = 2'))[0]).toMatchObject({
+      edit: { columns: ['id', 'amount', 'm', 'bin'] },
+    })
+    expect((await must('select * from by_amount'))[0]?.edit).toBeUndefined()
+    await d.apply?.('', { object: 'amounts', ops: [{ op: 'update', key: { id: '1' }, values: { bin: '0xBEEF' } }] })
+    expect((await must('select bin, cast(amount as varchar(50)) from amounts where id = 1'))[0]?.rows).toEqual([
+      ['0xBEEF', '12345678901234567.8912345678'],
+    ])
+  })
 
   it('finishes a procedure or script that returns more rows than the limit', async () => {
     await must('create table closed (x int)')
@@ -734,6 +771,17 @@ describe('sqlite opening', () => {
         0,
       )
       expect(res.at(-1)?.error).toMatch(/FOREIGN KEY/)
+      await d.query(
+        '',
+        "create table bl (id blob primary key, data blob, t text); insert into bl values (x'0102', x'DEADBEEF', '0xAB')",
+        0,
+      )
+      const [b] = await d.query('', 'select * from bl', 0)
+      expect(b?.rows).toEqual([['0x0102', '0xDEADBEEF', '0xAB']])
+      const key = { id: '0x0102' }
+      await d.apply?.('', { object: 'bl', ops: [{ op: 'update', key, values: { data: '0xDEADBEEE', t: '0xAC' } }] })
+      const [got] = await d.query('', 'select hex(data), t from bl', 0)
+      expect(got?.rows).toEqual([['DEADBEEE', '0xAC']])
       const [r] = await d.query('', "select 9007199254740993 as big, x'00ff' as b, 1234567.0 as f, 'x' as s", 0)
       expect(r?.rows).toEqual([['9007199254740993', '0x00FF', '1.234567e+06', 'x']])
     } finally {

@@ -24,6 +24,10 @@ export const dialects = {
   sqlserver: { quote: quoteWith('[', ']'), param: (n) => `@p${n}` },
 } satisfies Record<string, SqlDialect>
 
+/** What travels as a parameter: a cell as the grid sent it, or the bytes or number it stands for. */
+export type SqlArg = Cell | Uint8Array | bigint
+type SqlOp = { op: EditOp['op']; key?: Record<string, SqlArg>; values?: Record<string, SqlArg> }
+
 const sorted = (m: Record<string, unknown> | undefined) => Object.keys(m ?? {}).sort()
 
 /**
@@ -31,9 +35,13 @@ const sorted = (m: Record<string, unknown> | undefined) => Object.keys(m ?? {}).
  * reference (callers check it exists); column names are quoted here and values
  * always travel as parameters.
  */
-export function buildEdit(d: SqlDialect, object: string, op: EditOp): { sql: string; args: Cell[] } {
-  const args: Cell[] = []
-  const next = (v: Cell) => {
+export function buildEdit<T extends SqlArg = Cell>(
+  d: SqlDialect,
+  object: string,
+  op: SqlOp & { key?: Record<string, T>; values?: Record<string, T> },
+): { sql: string; args: (T | null)[] } {
+  const args: (T | null)[] = []
+  const next = (v: T | null) => {
     args.push(v)
     return d.param(args.length)
   }
@@ -63,7 +71,7 @@ export function buildEdit(d: SqlDialect, object: string, op: EditOp): { sql: str
       return { sql: `insert into ${object} (${cols.join(', ')}) values (${vals.join(', ')})`, args }
     }
   }
-  throw new Error(`unknown edit ${JSON.stringify((op as EditOp).op)}`)
+  throw new Error(`unknown edit ${JSON.stringify((op as SqlOp).op)}`)
 }
 
 /**

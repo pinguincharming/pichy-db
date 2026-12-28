@@ -1,9 +1,10 @@
 import sql from 'mssql'
-import { dialects } from '../edit.ts'
+import { dialects, type SqlArg } from '../edit.ts'
 import { firstKeyword, splitQualified, splitTSQL, sqlTokens } from '../sqlsplit.ts'
 import { type Cell, type Column, type Driver, emptyResult, errorMessage, type Result, type TreeNode } from '../types.ts'
 import {
   column,
+  columnTypes,
   goFloat,
   groupTree,
   type Queryer,
@@ -14,6 +15,7 @@ import {
   SqlDB,
   type SqlEngine,
   sqlText,
+  strictBinaryArg,
   type TableRef,
   type TreeRow,
   type Tx,
@@ -119,14 +121,31 @@ const typeName = (c: ColumnMeta) => {
   return t === 'variant' ? 'sql_variant' : t
 }
 
-/** A value as text, like the Go driver's: exact decimals, Go float format, times without a zone. */
+/**
+ * The driver gives decimals as JavaScript numbers, which are exact to 15 digits. A longer one comes out rounded, and
+ * toFixed would fill it up with digits that are not in the database.
+ */
+function decimalText(v: number, scale: number): string {
+  const text = String(v)
+  if (Math.abs(v) >= 1e21) return `≈${v.toPrecision(15)}`
+  const digits = /e/.test(text) ? 0 : text.replace(/\D/g, '').replace(/^0+/, '').length
+  return digits > 15 || Math.abs(v) > Number.MAX_SAFE_INTEGER ? `≈${text}` : v.toFixed(scale)
+}
+const decimals = ['decimal', 'numeric', 'money', 'smallmoney']
+
+/** Which columns hold a decimal that came out rounded. */
+const roundedIn = (meta: ColumnMeta[], rows: Cell[][]): number[] =>
+  meta.flatMap((c, i) =>
+    decimals.includes(typeName(c)) && rows.some((row) => String(row[i] ?? '').startsWith('≈')) ? [i] : [],
+  )
+
+/** A value as text, like the Go driver's: Go float format, times without a zone. */
 function cellText(c: ColumnMeta, v: unknown): Cell {
   const t = typeName(c)
   if (typeof v === 'number') {
     if (t === 'float') return goFloat(v, 64)
     if (t === 'real') return goFloat(v, 32)
-    if (t === 'decimal' || t === 'numeric') return v.toFixed(c.scale ?? 0)
-    if (t === 'money' || t === 'smallmoney') return v.toFixed(4)
+    if (decimals.includes(t)) return decimalText(v, t.endsWith('money') ? 4 : (c.scale ?? 0))
   }
   return sqlText(t, v)
 }
@@ -147,7 +166,7 @@ const metaOf = (rs: Recordset | undefined): ColumnMeta[] => rs?.columns ?? []
 
 type Parent = sql.ConnectionPool | sql.Transaction
 
-function request(parent: Parent, args: Cell[] = []): sql.Request {
+function request(parent: Parent, args: SqlArg[] = []): sql.Request {
   const r = new sql.Request(parent as sql.ConnectionPool)
   r.arrayRowMode = true
   args.forEach((a, i) => {
@@ -232,6 +251,10 @@ class SQLServerEngine implements SqlEngine {
 
   split(script: string): string[] {
     return splitTSQL(script)
+  }
+
+  arg(type: string, text: string): SqlArg {
+    return strictBinaryArg(type, text)
   }
 
   writes(stmt: string): boolean {
@@ -341,7 +364,7 @@ class SQLServerEngine implements SqlEngine {
               off()
               const canceledByUs = truncated && (failed as { code?: string } | undefined)?.code === 'ECANCEL'
               if (failed && !canceledByUs) reject(failed)
-              else resolve({ columns: columnsOf(meta), rows, truncated })
+              else resolve({ columns: columnsOf(meta), rows, truncated, rounded: roundedIn(meta, rows) })
             })
             r.batch(stmt)
           })
@@ -416,6 +439,11 @@ class SQLServerEngine implements SqlEngine {
       cols: await queryStrings(q, 'select name from sys.columns where object_id = object_id(@p1) order by column_id', [
         object,
       ]),
+      types: await columnTypes(
+        q,
+        'select name, type_name(system_type_id) from sys.columns where object_id = object_id(@p1)',
+        [object],
+      ),
       pk: await queryStrings(
         q,
         `select c.name from sys.indexes i

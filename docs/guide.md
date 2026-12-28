@@ -171,6 +171,9 @@ it. Unsaved changes in other results stay.
 
 - SQL databases save all changes in one transaction. An update or delete that would hit more or less than exactly one
   row fails, and nothing is saved.
+- Binary values are shown and written as hex, e.g. `0xDEADBEEF`.
+- A number shown with `≈` arrived rounded: D1 integers above 2^53, and SQL Server `decimal` and `money` values with more
+  than 15 digits. It cannot be edited or used as a key. Cast the column to text to see every digit.
 - MongoDB values are typed as JSON: `42`, `true`, `["a", "b"]`, `{"$date": "2026-01-01T00:00:00Z"}`. Text fields are
   edited without quotes. MongoDB has no transactions on a single server, so changes run in order and stop at the first
   failure.
@@ -215,7 +218,7 @@ D1 is SQLite on Cloudflare, reached through its HTTP API, so the query editor, t
 SQLite. Create an API token under My Profile > API Tokens with the account permission **D1: Edit** (or **D1: Read** for
 a read-only connection). The account id is on the Workers overview page and the database id in `wrangler.jsonc` or the
 D1 page. Each statement is one request; grid edits go out as one batch, which D1 runs as a transaction. D1 sends
-numbers as JSON, so integers above 2^53 lose precision. Dump, import and copy are not available for D1.
+numbers as JSON, so integers above 2^53 arrive rounded. They are shown with `≈`. Dump, import and copy are not available for D1.
 
 ### Dump, import and copy
 

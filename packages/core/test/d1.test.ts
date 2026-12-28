@@ -18,9 +18,10 @@ function fakeD1(db: DatabaseSync, token = 'tok'): typeof fetch {
   const run = ({ sql, params = [] }: Stmt) => {
     const st = db.prepare(sql)
     st.setReturnArrays(true)
+    st.setReadBigInts(true)
     if (st.columns().length) {
       const rows = (st.all(...params) as unknown as unknown[][]).map((r) =>
-        r.map((v) => (v instanceof Uint8Array ? [...v] : v)),
+        r.map((v) => (v instanceof Uint8Array ? [...v] : typeof v === 'bigint' ? Number(v) : v)),
       )
       return { results: { columns: st.columns().map((c) => c.name), rows }, meta: { changes: 0 }, success: true }
     }
@@ -125,6 +126,22 @@ describe('D1 driver', () => {
     }
     await expect(apply(d, edits)).rejects.toThrow(/nothing was saved/)
     expect(db.prepare('select idea from ideas where id = 1').get()?.idea).toBe('kasir')
+  })
+
+  it('does not edit rows by a number that arrived rounded', async () => {
+    db.exec(
+      'create table big (id integer primary key, n integer); insert into big values (9007199254740993, 1), (5, 2)',
+    )
+    const [r] = await d.query('', 'select * from big order by id desc', 0)
+    expect(r?.rows).toEqual([
+      ['≈9007199254740992', '1'],
+      ['5', '2'],
+    ])
+    expect(r?.edit).toBeUndefined()
+    expect(r?.warning).toContain('(id)')
+    db.exec('update big set id = 6, n = 9007199254740993 where n = 1')
+    const [n] = await d.query('', 'select * from big', 0)
+    expect(n?.edit).toMatchObject({ key: ['id'], columns: ['id', ''] })
   })
 
   it('blocks writes when read-only', async () => {

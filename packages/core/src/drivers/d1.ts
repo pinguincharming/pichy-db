@@ -1,7 +1,7 @@
 // Cloudflare D1 over its HTTP API. D1 is SQLite, so the SQL, catalog and
 // edits match the SQLite driver; only the transport differs.
 
-import { dialects } from '../edit.ts'
+import { dialects, type SqlArg } from '../edit.ts'
 import { mainVerb, splitQualified, splitSQL } from '../sqlsplit.ts'
 import type { Cell, Driver, Result, TreeNode } from '../types.ts'
 import { emptyResult, errorMessage } from '../types.ts'
@@ -39,7 +39,12 @@ type Statement = { sql: string; params?: (string | number | null)[] }
 type RawResult = { results?: { columns?: string[]; rows?: unknown[][] }; meta?: { changes?: number } }
 type ApiReply = { success?: boolean; result?: RawResult[] | null; errors?: { code?: number; message?: string }[] }
 
-const param = (v: Cell): string | number | null => (typeof v === 'boolean' ? (v ? 1 : 0) : v)
+function param(v: SqlArg): string | number | null {
+  if (typeof v === 'boolean') return v ? 1 : 0
+  if (typeof v === 'bigint') return String(v)
+  if (v instanceof Uint8Array) throw new Error('D1 takes no binary values here')
+  return v
+}
 
 /**
  * A grid edit must change exactly one row. D1 cannot hold a transaction open
@@ -91,10 +96,14 @@ export class D1Client {
   }
 }
 
+/** An integer above 2^53 has lost its last digits on the way: D1 sends JSON numbers. */
+const isRounded = (v: unknown) =>
+  typeof v === 'number' && Number.isInteger(v) && !Number.isSafeInteger(v) && Math.abs(v) < 2 ** 63
+
 /** D1 sends JSON values: integers and floats look the same, blobs are byte arrays. */
 function cellText(v: unknown): Cell {
   if (v === null || v === undefined) return null
-  if (typeof v === 'number') return Number.isInteger(v) ? String(v) : goFloat(v)
+  if (typeof v === 'number') return isRounded(v) ? `≈${BigInt(v)}` : Number.isInteger(v) ? String(v) : goFloat(v)
   if (typeof v === 'string') return v
   if (Array.isArray(v)) return bytesText('', Uint8Array.from(v as number[]))
   return JSON.stringify(v)
@@ -105,7 +114,8 @@ function rowsOf(r: RawResult, limit: number): Rows & { truncated: boolean } {
   let rows = r.results?.rows ?? []
   const truncated = limit > 0 && rows.length > limit
   if (truncated) rows = rows.slice(0, limit)
-  return { columns, rows: rows.map((row) => row.map(cellText)), truncated }
+  const rounded = columns.flatMap((_, i) => (rows.some((row) => isRounded(row[i])) ? [i] : []))
+  return { columns, rows: rows.map((row) => row.map(cellText)), truncated, rounded }
 }
 
 const qt = dialects.sqlite.quote
