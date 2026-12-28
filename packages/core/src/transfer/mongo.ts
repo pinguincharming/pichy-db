@@ -1,9 +1,10 @@
 // Copying, dumping and importing MongoDB databases with the driver.
 //
 // A dump is Pichy DB's own format: a gzipped stream of BSON documents, a
-// header first, then per collection a record with its indexes followed by
+// header first, then per collection a record with its indexes and settings followed by
 // one record per document. slimdb wrote the same format, so its dumps import too.
 
+import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
 import { createReadStream } from 'node:fs'
 import { open } from 'node:fs/promises'
@@ -20,6 +21,7 @@ import {
   MongoBulkWriteError,
 } from 'mongodb'
 import { docEntries, isDoc, mongoClient, toNumber, typedRead, urlDatabase } from '../drivers/mongo.ts'
+import { sameServer } from '../localtarget.ts'
 import { errorMessage } from '../types.ts'
 import type { CopyOptions, CopyReport, Log } from './types.ts'
 
@@ -28,6 +30,25 @@ const oldDumpMagic = 'slimdb-mongo-dump'
 const batchSize = 1000
 
 const deserialize = (b: Uint8Array) => BSON.deserialize(b, typedRead) as Document
+
+/**
+ * Whether both clients reach the same database, under whatever host name or user: a document written into a
+ * collection of its own through the target shows up on the source. Nothing is written through the source.
+ */
+async function sameDatabase(srcDB: Db, dstDB: Db, src: string, dst: string): Promise<boolean> {
+  if (srcDB.databaseName !== dstDB.databaseName) return false
+  const name = `pichy_db_copy_check_${randomBytes(6).toString('hex')}`
+  const marker = dstDB.collection(name)
+  try {
+    await marker.insertOne({})
+    return (await srcDB.collection(name).findOne({}, { readPreference: 'primaryPreferred' })) !== null
+  } catch {
+    // This user may not create collections: all that is left is to compare the addresses.
+    return sameServer({ kind: 'mongo', url: src }, { kind: 'mongo', url: dst })
+  } finally {
+    await marker.drop().catch(() => {})
+  }
+}
 
 export async function copyMongo(
   src: string,
@@ -47,9 +68,12 @@ export async function copyMongo(
     const dstDB = dstClient.db(dstName)
     let specs: Document[]
     try {
-      specs = await srcDB.listCollections({}, { nameOnly: false }).toArray()
+      specs = await srcDB.listCollections({}, { nameOnly: false, ...typedRead }).toArray()
     } catch (e) {
       throw new Error(`list source collections: ${errorMessage(e)}`)
+    }
+    if (await sameDatabase(srcDB, dstDB, src, dst)) {
+      throw new Error('source and target are the same database, nothing was changed')
     }
     log(`copying ${specs.length} collections from ${srcName} into ${dstName}`)
     for (const spec of specs) {
@@ -61,7 +85,7 @@ export async function copyMongo(
       }
       signal?.throwIfAborted()
       try {
-        await copyCollection(srcDB, dstDB, name, opt, report, log, signal)
+        await copyCollection(srcDB, dstDB, name, spec.options, opt, report, log, signal)
       } catch (e) {
         if (signal?.aborted) throw e
         throw new Error(`${name}: ${errorMessage(e)}`)
@@ -77,13 +101,14 @@ async function copyCollection(
   srcDB: Db,
   dstDB: Db,
   name: string,
+  options: unknown,
   opt: CopyOptions,
   report: CopyReport,
   log: Log,
   signal?: AbortSignal,
 ) {
   const src = srcDB.collection(name)
-  const dst = await prepare(dstDB, name, opt)
+  const dst = await prepare(dstDB, name, options, opt, report, log)
   const batch = new Batch(dst, name, report, log)
   if (opt.mode !== 'schema') {
     const cur = src.find({}, { ...typedRead, ...(signal ? { signal } : {}) })
@@ -105,11 +130,27 @@ async function copyCollection(
 }
 
 /** Replaces the target collection in all and schema mode, and empties it in data mode. */
-async function prepare(db: Db, name: string, opt: CopyOptions): Promise<Collection> {
+async function prepare(
+  db: Db,
+  name: string,
+  options: unknown,
+  opt: CopyOptions,
+  report: CopyReport,
+  log: Log,
+): Promise<Collection> {
   const coll = db.collection(name)
   if (opt.mode !== 'data') {
     await coll.drop()
-    await db.createCollection(name)
+    const settings = isDoc(options) ? docEntries(options) : []
+    try {
+      // The command takes the settings as listCollections gives them: validator, collation, capped and so on.
+      await db.command(Object.fromEntries([['create', name], ...settings]))
+    } catch (e) {
+      if (!settings.length) throw e
+      const names = settings.map(([k]) => k).join(', ')
+      warn(report, log, `${name}: created without its settings (${names}): ${errorMessage(e)}`)
+      await db.createCollection(name)
+    }
   } else {
     await coll.deleteMany({})
   }
@@ -144,13 +185,31 @@ class Batch {
   async flush() {
     if (!this.docs.length) return
     const n = this.docs.length
+    const errorsOf = (e: unknown) => {
+      if (!(e instanceof MongoBulkWriteError)) throw e
+      return Array.isArray(e.writeErrors) ? e.writeErrors : [e.writeErrors]
+    }
     try {
       await this.coll.insertMany(this.docs, { ordered: false })
     } catch (e) {
-      if (!(e instanceof MongoBulkWriteError)) throw e
       // E.g. a document the target's own unique index refuses.
-      const errors = Array.isArray(e.writeErrors) ? e.writeErrors : [e.writeErrors]
-      const first = errors[0]?.errmsg ?? e.message
+      let errors = errorsOf(e)
+      // Documents older than the collection's validator are fine in the source, so they go in here too.
+      const invalid = errors.filter((x) => x.code === 121)
+      if (invalid.length) {
+        const docs = invalid.flatMap((x) => this.docs[x.index] ?? [])
+        const others = errors.filter((x) => x.code !== 121)
+        errors = await this.coll.insertMany(docs, { ordered: false, bypassDocumentValidation: true }).then(
+          () => others,
+          () => errors,
+        )
+        if (!errors.length) {
+          this.count += n
+          this.docs = []
+          return
+        }
+      }
+      const first = errors[0]?.errmsg ?? errorMessage(e)
       warn(this.report, this.log, `${this.name}: ${errors.length} documents skipped (${first})`)
     }
     this.count += n
@@ -243,7 +302,7 @@ export async function dumpMongo(
   }
   try {
     const db = client.db(name)
-    const specs = await db.listCollections({}, { nameOnly: false }).toArray()
+    const specs = await db.listCollections({}, { nameOnly: false, ...typedRead }).toArray()
     await write(BSON.serialize({ magic: dumpMagic, version: new BSON.Int32(1), database: name, mode: opt.mode }))
     for (const spec of specs) {
       const collName = String(spec.name)
@@ -258,6 +317,7 @@ export async function dumpMongo(
       if (opt.mode !== 'data') {
         indexes = await coll.listIndexes(typedRead).toArray()
         if (indexes.length) rec.indexes = indexes
+        if (isDoc(spec.options) && docEntries(spec.options).length) rec.options = spec.options
       }
       await write(BSON.serialize(rec))
       let n = 0
@@ -380,7 +440,7 @@ export async function restoreMongo(
       }
       if (typeof rec.collection !== 'string' || !rec.collection) throw new Error('the dump file is damaged')
       await finish()
-      const coll = await prepare(db, rec.collection, opt)
+      const coll = await prepare(db, rec.collection, rec.options, opt, report, log)
       const indexes = Array.isArray(rec.indexes) ? (rec.indexes as Document[]) : []
       current = { name: rec.collection, batch: new Batch(coll, rec.collection, report, log), indexes }
     }

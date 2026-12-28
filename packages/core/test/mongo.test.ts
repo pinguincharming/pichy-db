@@ -354,6 +354,52 @@ describe('mongo transfer', () => {
     )
   })
 
+  it('refuses a target that is the same database under another URL', async () => {
+    await run(m, 'samedb', 'db.orders.insertMany([{ _id: 1 }, { _id: 2 }])')
+    for (const mode of ['all', 'data', 'schema'] as const) {
+      await expect(copyMongo(url('samedb'), url(), { mode }, () => {})).rejects.toThrow('the same database')
+    }
+    expect(await client.db('samedb').collection('orders').countDocuments()).toBe(2)
+    expect((await client.db('samedb').listCollections().toArray()).map((c) => c.name)).toEqual(['orders'])
+  })
+
+  it('keeps validators, collation, capped and time series settings in a copy and a dump', async () => {
+    const src = client.db('optsrc')
+    await src.collection('people').insertOne({ _id: 0 as never, note: 'older than the validator' })
+    const validator = { $jsonSchema: { required: ['name'], properties: { n: { minimum: 1.5 } } } }
+    await src.command({ collMod: 'people', validator, validationLevel: 'moderate' })
+    await src.createCollection('tags', { collation: { locale: 'en', strength: 2 } })
+    await src.collection('tags').insertOne({ t: 'Blue' })
+    await src.createCollection('log', { capped: true, size: 8192, max: 10 })
+    await src.createCollection('temps', { timeseries: { timeField: 'at', metaField: 'room' } })
+    await src.collection('temps').insertOne({ at: new Date(), room: 'a', c: 21 })
+
+    const dir = await mkdtemp(join(tmpdir(), 'altivola-mongo-'))
+    try {
+      const path = join(dir, 'x.mongo.gz')
+      const out = createWriteStream(path)
+      await dumpMongo(url('optsrc'), { mode: 'all' }, out, () => {})
+      out.end()
+      await once(out, 'close')
+      expect(await copyMongo(url('optsrc'), url('optcopy'), { mode: 'all' }, () => {})).toEqual({ warnings: [] })
+      expect(await restoreMongo(url('optimport'), { mode: 'all' }, path, () => {})).toEqual({ warnings: [] })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+    const settings = async (name: string) =>
+      Object.fromEntries(
+        (await client.db(name).listCollections().toArray()).map((c) => [c.name, (c as { options?: unknown }).options]),
+      )
+    const want = await settings('optsrc')
+    expect(want.people).toEqual({ validator, validationLevel: 'moderate', validationAction: 'error' })
+    for (const name of ['optcopy', 'optimport']) {
+      expect(await settings(name)).toEqual(want)
+      expect(await client.db(name).collection('tags').countDocuments({ t: 'blue' })).toBe(1)
+      expect(await client.db(name).collection('people').countDocuments()).toBe(1)
+      expect(await client.db(name).collection('temps').countDocuments()).toBe(1)
+    }
+  })
+
   it('turns documents the target refuses into warnings', async () => {
     await run(m, 'refsrc', 'db.a.insertMany([{ _id: 1, n: 1 }, { _id: 2, n: 1 }])')
     await run(m, 'refdst', 'db.a.createIndex({ n: 1 }, { unique: true })')
