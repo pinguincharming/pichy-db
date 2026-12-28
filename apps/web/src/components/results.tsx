@@ -37,6 +37,7 @@ import {
   originalFor,
   prettyJSON,
   type RowRef,
+  rereadScript,
   withChange,
 } from '@/lib/grid'
 import { activeConn, type Pending, pendingCount, runQuery, setView, updateTab, useApp } from '@/lib/state'
@@ -80,6 +81,7 @@ export function Results() {
 
   async function submit() {
     if (!tab || !conn || !r?.edit || !pending) return
+    const at = tab.rtab
     const ops = buildOps(r, conn, pending)
     if (!ops.length) return setPending(undefined)
     const dels = Object.keys(pending.del).length
@@ -94,10 +96,12 @@ export function Results() {
         ops,
       })
       toast(res.message || 'Saved')
-      setPending(undefined)
-      // Re-read only the statement behind this result: the rest of the script may write.
-      const again = r.statement ?? tab.lastQuery
-      if (again) await runQuery({ ...tab, pending: {} }, again, { keepPending: true })
+      updateTab(tab.id, (t) => {
+        const { [at]: _saved, ...others } = t.pending
+        return { pending: others }
+      })
+      const again = rereadScript(tab.results, at)
+      if (again) await runQuery(tab, again, { replace: at })
     } catch (e) {
       setSaveError(message(e))
     } finally {

@@ -147,6 +147,33 @@ export function buildOps(r: Result, conn: Conn, p: Pending): EditOp[] {
   return ops
 }
 
+const leadingComments = /^(?:\s+|(?:--|#)[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)+/
+
+/**
+ * The script that reads result i again after an edit: its own statement, and the USE and SET statements
+ * before it, since those decide which database or schema it reads. The rest of the script may write.
+ */
+export function rereadScript(results: Result[], i: number): string | undefined {
+  const own = results[i]?.statement
+  if (!own) return undefined
+  const session = results
+    .slice(0, i)
+    .map((r) => r.statement ?? '')
+    .filter((s) => /^(?:use|set)\b/i.test(s.replace(leadingComments, '')))
+  return [...session, own].join('\n;\n')
+}
+
+/** Puts a re-read result in place of result i. The other results keep their unsaved edits. */
+export function replaceResult(
+  tab: { results: Result[]; pending: Record<number, Pending> },
+  i: number,
+  reread: Result[],
+): { results: Result[]; pending: Record<number, Pending> } {
+  const { [i]: _saved, ...pending } = tab.pending
+  const last = reread[reread.length - 1]
+  return { results: tab.results.map((r, at) => (at === i && last ? last : r)), pending }
+}
+
 export function asCSV(r: Result): string {
   const esc = (v: Cell | undefined) => {
     const s = cellText(v)

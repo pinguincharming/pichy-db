@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Cell, Result } from '../src/lib/api.ts'
-import { asCSV, asJSON, barScale, displayNumber } from '../src/lib/grid.ts'
+import { asCSV, asJSON, barScale, displayNumber, replaceResult, rereadScript } from '../src/lib/grid.ts'
 
 function result(values: Cell[], name = 'orders', type = ''): Result {
   return { columns: [{ name, type }], rows: values.map((v) => [v]), affected: 0, truncated: false, ms: 0 }
@@ -139,4 +139,31 @@ test('run numbering resumes after the latest saved run on reload', () => {
   assert.equal(first[0]?.number, 13)
   const second = captureRun(first, 'select 2', '', 'Query', 1, [], 12)
   assert.equal(second[0]?.number, 14)
+})
+
+test('saving one result reads only that one again and keeps the edits of the others', () => {
+  const edit = { upd: { 0: { 0: { value: 'x', text: 'x', wire: 'x' } } }, del: {}, ins: [] }
+  const tab = { results: [result(['a']), result(['b'])], pending: { 0: edit, 1: edit } }
+  const next = replaceResult(tab, 0, [result([]), result(['saved'])])
+  assert.deepEqual(
+    next.results.map((r) => r.rows),
+    [[['saved']], [['b']]],
+  )
+  assert.deepEqual(next.pending, { 1: edit })
+})
+
+test('reading a result again keeps the database the script picked and leaves out its writes', () => {
+  const script = [
+    '-- look at staging\nuse staging',
+    "insert into log values ('x')",
+    'set search_path = app',
+    'select * from settings',
+    'select * from users -- all',
+  ]
+  const results = script.map((statement) => ({ ...result([]), statement }))
+  assert.equal(
+    rereadScript(results, 4),
+    '-- look at staging\nuse staging\n;\nset search_path = app\n;\nselect * from users -- all',
+  )
+  assert.equal(rereadScript([result([])], 0), undefined)
 })

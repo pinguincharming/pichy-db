@@ -9,6 +9,7 @@ import { create } from 'zustand'
 import { captureRun, type Run } from './analysis'
 import { api, type Cell, type Conn, message, type Result, type TreeNode } from './api'
 import { ask } from './ask'
+import { replaceResult } from './grid'
 import { storage } from './storage'
 
 /** Grid edits waiting for Submit, per result. Keys of upd/del are row indexes, of the inner maps column indexes. */
@@ -35,7 +36,6 @@ export type QTab = {
   totalMs?: number
   runs?: Run[]
   savedRuns?: Run[]
-  lastQuery?: string
   running?: boolean
   pending: Record<number, Pending>
 }
@@ -399,11 +399,14 @@ export function cancelRun(tabId: string) {
   running.get(tabId)?.abort()
 }
 
-/** Runs query in a tab. explain asks for the plan instead. */
+/**
+ * Runs query in a tab. explain asks for the plan instead. replace is the index of a result that was just
+ * saved: only that one is read again, and the others stay with their unsaved edits.
+ */
 export async function runQuery(
   tab: QTab,
   query: string,
-  { explain = false, analyze = false, keepPending = false } = {},
+  { explain = false, analyze = false, replace }: { explain?: boolean; analyze?: boolean; replace?: number } = {},
 ) {
   const conn = get().conns.find((c) => c.id === tab.connId)
   if (!conn || tab.archivedAt || running.has(tab.id)) return
@@ -412,7 +415,7 @@ export async function runQuery(
     return
   }
   const dirty = Object.values(tab.pending).some((p) => pendingCount(p) > 0)
-  if (dirty && !keepPending) {
+  if (dirty && replace === undefined) {
     if (!(await ask('The unsaved changes in the results will be lost.', 'Discard changes'))) return
     if (running.has(tab.id)) return
   }
@@ -441,7 +444,7 @@ export async function runQuery(
         { signal: ctrl.signal },
       )
       results = response.results
-      updateTab(tab.id, { lastQuery: query, autoTitle: response.title })
+      if (replace === undefined) updateTab(tab.id, { autoTitle: response.title })
     }
   } catch (e) {
     results = [
@@ -464,7 +467,8 @@ export async function runQuery(
   const current = get().tabs.find((t) => t.id === tab.id)
   if (!current) return
   const lastSavedNumber = Math.max(0, ...(current.savedRuns ?? []).map((r) => r.number))
-  showResults(tab.id, results, ms)
+  if (replace === undefined) showResults(tab.id, results, ms)
+  else updateTab(tab.id, { ...replaceResult(current, replace, results), totalMs: ms })
   updateTab(tab.id, {
     lastRun: {
       at: Date.now(),

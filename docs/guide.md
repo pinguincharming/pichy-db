@@ -161,7 +161,8 @@ The **Limit** selector defaults to 500 rows. For comparisons, the separate run p
 A result is editable when its rows come from one table and include the table's primary key (for MongoDB: documents
 from `find` with their `_id`). The status line then says _editable_. Double-click a cell to change it, use **+ Row**,
 **− Row** and **NULL**, and **Submit** to save. Changes stay pending (highlighted) until you submit, and **Revert**
-drops them. After a submit, only the statement behind the result runs again.
+drops them. After a submit, only the statement behind the result runs again, with the `USE` and `SET` statements before
+it. Unsaved changes in other results stay.
 
 - SQL databases save all changes in one transaction. An update or delete that would hit more or less than exactly one
   row fails, and nothing is saved.
