@@ -174,6 +174,8 @@ it. Unsaved changes in other results stay.
 - MongoDB values are typed as JSON: `42`, `true`, `["a", "b"]`, `{"$date": "2026-01-01T00:00:00Z"}`. Text fields are
   edited without quotes. MongoDB has no transactions on a single server, so changes run in order and stop at the first
   failure.
+- A MongoDB field that a projection shows only in part, such as `{ "address.city": 1 }`, cannot be edited, since saving it
+  would replace the whole field.
 - Read-only connections never show the edit buttons.
 
 ### MongoDB syntax

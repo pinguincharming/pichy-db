@@ -61,6 +61,68 @@ describe('mongo driver', () => {
     expect(r?.edit).toBeUndefined()
   })
 
+  it('does not let a partly shown field be edited', async () => {
+    await run(
+      m,
+      'options',
+      'db.places.insertOne({ _id: 1, name: "a", address: { city: "Bandung", zip: 1 }, tags: [1, 2] })',
+    )
+    const columns = async (q: string) => (await run(m, 'options', q))[0]?.edit?.columns
+    expect(await columns('db.places.find({}, { "address.city": 1, name: 1 })')).toEqual(['_id', 'name', ''])
+    expect(await columns('db.places.find({}, { address: { city: 1 } })')).toEqual(['_id', ''])
+    expect(await columns('db.places.find({}, { "address.zip": 0 })')).toEqual(['_id', 'name', '', 'tags'])
+    expect(await columns('db.places.find({}, { tags: { $slice: 1 } })')).toEqual(['_id', 'name', 'address', ''])
+    expect(await columns('db.places.find({ tags: 2 }, { "tags.$": 1 })')).toEqual(['_id', ''])
+    expect(await columns('db.places.find({}).projection({ name: "$address.city" })')).toEqual(['_id', ''])
+    expect(await columns('db.places.find({}, { name: 1, address: true })')).toEqual(['_id', 'name', 'address'])
+    expect(await columns('db.places.find({}, { tags: 0 })')).toEqual(['_id', 'name', 'address'])
+    // The _id would not find the document again.
+    expect(await columns('db.places.find({}, { _id: "$name", name: 1 })')).toBeUndefined()
+  })
+
+  it('passes options on and refuses the ones it does not know', async () => {
+    const indexes = async () =>
+      Object.fromEntries(
+        (await client.db('options').collection('members').listIndexes().toArray()).map((i) => [i.name, i]),
+      )
+    const [made] = await run(
+      m,
+      'options',
+      `db.members.createIndex({ email: 1, at: -1 }, { unique: true, partialFilterExpression: { deleted: false },
+        collation: { locale: "en", strength: 2 }, hidden: true })`,
+    )
+    expect(made?.message).toBe('created index email_1_at_-1')
+    expect((await indexes())['email_1_at_-1']).toMatchObject({
+      unique: true,
+      hidden: true,
+      partialFilterExpression: { deleted: false },
+      collation: { locale: 'en', strength: 2 },
+    })
+    await run(m, 'options', 'db.members.createIndex({ note: "text" }, { name: "words", weights: { note: 3 } })')
+    expect((await indexes()).words).toMatchObject({ weights: { note: 3 } })
+    const error = async (q: string) => (await m.query('options', q, 0))[0]?.error
+    expect(await error('db.members.createIndex({ a: 1 }, { uniqe: true })')).toMatch(/uniqe/)
+
+    await run(
+      m,
+      'options',
+      'db.members.insertMany([{ _id: 1, n: [1, 5] }, { _id: 1 }, { _id: 2, n: [5] }], { ordered: false })',
+    ).catch(() => {})
+    const coll = client.db('options').collection('members')
+    expect(await coll.countDocuments()).toBe(2)
+    await run(
+      m,
+      'options',
+      'db.members.updateMany({}, { $set: { "n.$[x]": 0 } }, { arrayFilters: [{ x: { $gte: 5 } }] })',
+    )
+    expect((await coll.find().sort({ _id: 1 }).toArray()).map((d) => d.n)).toEqual([[1, 0], [0]])
+    await run(m, 'options', 'db.members.updateOne({ _id: 9 }, { $set: { a: 1 } }, { upsert: true })')
+    expect(await coll.countDocuments()).toBe(3)
+    expect(await error('db.members.updateOne({ _id: 9 }, { $set: { a: 2 } }, { upsrt: true })')).toMatch(/option upsrt/)
+    expect(await error('db.members.deleteMany({}, { limit: 1 })')).toMatch(/option limit/)
+    expect(await coll.countDocuments()).toBe(3)
+  })
+
   it('marks truncation by the limit, but not by the user limit', async () => {
     let [r] = await run(m, dbName, 'db.users.find()', 2)
     expect(r?.rows).toHaveLength(2)

@@ -389,13 +389,14 @@ async function collCall(
     }
     case 'insertOne': {
       const doc = withId(docArg(a, 0, true))
-      const res = await coll.insertOne(doc)
+      const res = await coll.insertOne(doc, options(call, 1, ['bypassDocumentValidation', 'comment']))
       return { ...valueResult('insertedId', display(res.insertedId)), affected: 1, message: 'inserted 1 document' }
     }
     case 'insertMany': {
       const docs = argAt(a, 0)
       if (!Array.isArray(docs) || !docs.every(isDoc)) throw new Error('insertMany needs an array of documents')
-      const res = await coll.insertMany(docs.map(withId))
+      const opt = options(call, 1, ['ordered', 'bypassDocumentValidation', 'comment'])
+      const res = await coll.insertMany(docs.map(withId), opt)
       return emptyResult({ affected: res.insertedCount, message: `inserted ${res.insertedCount} documents` })
     }
     case 'updateOne':
@@ -405,11 +406,12 @@ async function collCall(
     case 'deleteOne':
     case 'deleteMany': {
       const filter = docArg(a, 0, true)
-      const res = call.name === 'deleteOne' ? await coll.deleteOne(filter) : await coll.deleteMany(filter)
+      const opt = options(call, 1, ['collation', 'hint', 'let', 'comment'])
+      const res = call.name === 'deleteOne' ? await coll.deleteOne(filter, opt) : await coll.deleteMany(filter, opt)
       return emptyResult({ affected: res.deletedCount, message: `deleted ${res.deletedCount} documents` })
     }
     case 'createIndex':
-      return createIndex(coll, a)
+      return createIndex(db, coll, a)
     case 'dropIndex': {
       const name = firstString(a)
       if (name === undefined) throw new Error('dropIndex needs the index name')
@@ -479,50 +481,78 @@ async function find(
   }
   opts.batchSize = batchSize(Math.max(effective, userLimit))
   const r = await readCursor(coll.find(filter, opts), effective)
-  const edit = mongoEditInfo(coll, r)
+  const edit = mongoEditInfo(coll, r, opts.projection as Document | undefined)
   if (edit) r.edit = edit
   return r
+}
+
+/** The options of a write, passed on as written. One that is not known here is an error and never just dropped. */
+function options(call: MongoCall, i: number, known: string[]): Document {
+  const opt = docArg(call.args, i, false)
+  const other = docKeys(opt).find((k) => !known.includes(k))
+  if (other) throw new Error(`${call.name} does not take the option ${other} here; known: ${known.join(', ')}`)
+  return Object.fromEntries(docEntries(opt))
 }
 
 async function update(coll: Collection, call: MongoCall): Promise<Result> {
   const filter = docArg(call.args, 0, true)
   const upd = argAt(call.args, 1)
   if (upd === null) throw new Error(`${call.name} needs a filter and an update`)
-  const opt = docArg(call.args, 2, false)
-  const upsert = get(opt, 'upsert') === true
+  const known = ['upsert', 'collation', 'hint', 'let', 'bypassDocumentValidation', 'sort', 'comment']
+  const opt = options(call, 2, call.name === 'replaceOne' ? known : [...known, 'arrayFilters'])
   const res =
     call.name === 'updateOne'
-      ? await coll.updateOne(filter, upd as Document, { upsert })
+      ? await coll.updateOne(filter, upd as Document, opt)
       : call.name === 'updateMany'
-        ? await coll.updateMany(filter, upd as Document, { upsert })
-        : await coll.replaceOne(filter, upd as Document, { upsert })
+        ? await coll.updateMany(filter, upd as Document, opt)
+        : await coll.replaceOne(filter, upd as Document, opt)
   let msg = `matched ${res.matchedCount}, modified ${res.modifiedCount}`
   if (res.upsertedCount > 0) msg += `, upserted ${display(res.upsertedId)}`
   return emptyResult({ affected: res.modifiedCount + res.upsertedCount, message: msg })
 }
 
-async function createIndex(coll: Collection, a: MongoValue[]): Promise<Result> {
+/** Sends the options as written: the server refuses what it does not know, while the driver would leave it out. */
+async function createIndex(db: Db, coll: Collection, a: MongoValue[]): Promise<Result> {
   const keys = docArg(a, 0, true)
-  const opt = docArg(a, 1, false)
-  const io: Document = {}
-  const name = get(opt, 'name')
-  if (typeof name === 'string') io.name = name
-  if (get(opt, 'unique') === true) io.unique = true
-  if (get(opt, 'sparse') === true) io.sparse = true
-  const ttl = get(opt, 'expireAfterSeconds')
-  if (ttl !== undefined && ttl !== null) io.expireAfterSeconds = toNumber(ttl)
-  const made = await coll.createIndex(keys, io)
-  return emptyResult({ message: `created index ${made}` })
+  const { commitQuorum, name, ...opt } = Object.fromEntries(docEntries(docArg(a, 1, false)))
+  const indexName =
+    typeof name === 'string'
+      ? name
+      : docEntries(keys)
+          .map(([k, v]) => `${k}_${display(v)}`)
+          .join('_')
+  await db.command({
+    createIndexes: coll.collectionName,
+    indexes: [{ ...opt, key: keys, name: indexName }],
+    ...(commitQuorum === undefined ? {} : { commitQuorum }),
+  })
+  return emptyResult({ message: `created index ${indexName}` })
 }
 
 // --- grid edits ---
 
+/**
+ * The top-level fields a projection shows only a part of, or computes, e.g. {"address.city": 1}, {tags: {$slice: 1}}
+ * or {name: "$other"}. Saving such a cell would replace the whole field with what is shown.
+ */
+function partialFields(projection: Document | undefined): Set<string> {
+  const whole = (v: unknown) => typeof v === 'boolean' || ['Int32', 'Long', 'Double'].includes(bsonKind(v) ?? '')
+  return new Set(
+    docEntries(projection ?? {})
+      .filter(([k, v]) => k.includes('.') || !whole(v))
+      .map(([k]) => k.split('.')[0] ?? ''),
+  )
+}
+
 /** Makes find results editable when every document has an _id. */
-function mongoEditInfo(coll: Collection, r: Result): EditInfo | undefined {
+function mongoEditInfo(coll: Collection, r: Result, projection: Document | undefined): EditInfo | undefined {
+  const partial = partialFields(projection)
+  if (partial.has('_id')) return undefined
   const idx = r.columns.findIndex((c) => c.name === '_id')
   if (idx < 0 || !r.rows.length) return undefined
   if (r.rows.some((row) => row[idx] === null || row[idx] === undefined)) return undefined
-  return { object: coll.collectionName, database: coll.dbName, key: ['_id'], columns: r.columns.map((c) => c.name) }
+  const columns = r.columns.map((c) => (partial.has(c.name) ? '' : c.name))
+  return { object: coll.collectionName, database: coll.dbName, key: ['_id'], columns }
 }
 
 const INT32_MIN = -(2n ** 31n)
