@@ -129,8 +129,23 @@ describe('D1 driver', () => {
 
   it('blocks writes when read-only', async () => {
     const ro = await openD1(url, true, fakeD1(db))
-    const [r] = await ro.query('', 'delete from ideas', 0)
-    expect(r?.error).toBe(new ReadOnlyError().message)
+    for (const q of [
+      'delete from ideas',
+      'with x as (select 1) delete from ideas',
+      '/* /* */ delete from ideas -- */',
+    ]) {
+      const res = await ro.query('', q, 0)
+      expect(res.at(-1)?.error, q).toBe(new ReadOnlyError().message)
+    }
+    expect(db.prepare('select count(*) n from ideas').get()?.n).toBe(2)
+    for (const q of [
+      'with [delete] as (select id from ideas) select * from [delete]',
+      'select idea as "update", `raw` from ideas -- delete',
+      'pragma table_info(ideas)',
+    ]) {
+      const [r] = await ro.query('', q, 0)
+      expect(r?.error, q).toBeUndefined()
+    }
     await expect(apply(ro, { object: '"ideas"', ops: [{ op: 'delete', key: { id: '1' } }] })).rejects.toThrow(
       ReadOnlyError,
     )

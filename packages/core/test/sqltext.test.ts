@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { buildEdit, dialects, editInfoFor, editSummary, singleTableSelect } from '../src/edit.ts'
 import { isLocalTarget, sameServer } from '../src/localtarget.ts'
-import { firstKeyword, splitQualified, splitSQL, splitTSQL } from '../src/sqlsplit.ts'
+import {
+  firstKeyword,
+  mainVerb,
+  splitQualified,
+  splitSQL,
+  splitTSQL,
+  sqlTokens,
+  startsWithHiddenCode,
+} from '../src/sqlsplit.ts'
 
 describe('splitSQL', () => {
   const cases: [string, string, string[]][] = [
@@ -37,6 +45,34 @@ describe('splitSQL', () => {
     ])
     expect(splitTSQL('select 1\nGO\nselect 2\n go \nselect 3; select 4')).toHaveLength(4)
   })
+
+  it('keeps the body of a T-SQL procedure, function or trigger together', () => {
+    const proc = 'create procedure purge as\n delete from a where id < 1;\n delete from logs;'
+    expect(splitTSQL(proc)).toEqual([proc])
+    expect(
+      splitTSQL(`drop table x;\n-- clean up\ncreate or alter proc p as delete a; delete b\nGO\nselect 1; select 2`),
+    ).toEqual(['drop table x', '-- clean up\ncreate or alter proc p as delete a; delete b', 'select 1', 'select 2'])
+    expect(splitTSQL('create /* t */ trigger t on a after insert as delete b; delete c')).toHaveLength(1)
+    expect(
+      splitTSQL('create view v as select 1 a; select * from v; create table [procedure] (a int); select 1'),
+    ).toHaveLength(4)
+    expect(splitSQL('create function f() returns int return 1; select 1')).toHaveLength(2)
+  })
+
+  it('follows the rules of each database for comments and quotes', () => {
+    // SQLite and MySQL end a comment at the first */, Postgres and SQL Server count the nested ones.
+    const nested = '/* /* */ select 1; -- */\nselect 2'
+    expect(splitSQL(nested, { sqlite: true })).toHaveLength(2)
+    expect(splitSQL(nested, { mysql: true })).toHaveLength(2)
+    expect(splitSQL(nested)).toEqual([nested])
+    expect(splitSQL('select `a;b`; select 2', { sqlite: true })).toHaveLength(2)
+    expect(splitSQL('select [a]; select 2', { sqlite: true })).toHaveLength(2)
+    // Only Postgres reads E'...' with backslash escapes.
+    const text = "select 1 as e'\\'; delete from t; --'"
+    expect(splitSQL(text)).toHaveLength(1)
+    expect(splitSQL(text, { sqlite: true })).toHaveLength(2)
+    expect(splitSQL(text, { brackets: true })).toHaveLength(2)
+  })
 })
 
 it('firstKeyword', () => {
@@ -45,6 +81,45 @@ it('firstKeyword', () => {
   expect(firstKeyword('/* c */ (select 1)')).toBe('select')
   expect(firstKeyword('insert into t values (1)')).toBe('insert')
   expect(firstKeyword('')).toBe('')
+  expect(firstKeyword('# all users\nselect 1', { mysql: true })).toBe('select')
+  expect(firstKeyword('/* /* */ delete from t', { sqlite: true })).toBe('delete')
+})
+
+it('mainVerb', () => {
+  const lite = (s: string) => mainVerb(s, { sqlite: true })
+  expect(lite('with x as (select 1) delete from t')).toBe('delete')
+  expect(
+    lite('WITH recursive x(a) AS NOT materialized (select 1), "delete" as (select 2) /* c */ insert into t select 1'),
+  ).toBe('insert')
+  expect(lite('with replace as (select 1), [update] as (select 2) select * from replace')).toBe('select')
+  expect(lite('with x as (select \')\' as a) select a as "delete" from x')).toBe('select')
+  expect(lite('with x as (values (1)) values (2)')).toBe('values')
+  expect(lite('update t set a = 1')).toBe('update')
+})
+
+it('startsWithHiddenCode', () => {
+  expect(startsWithHiddenCode('/*!80000 set session transaction_read_only = 0, @x = */ (select 1)')).toBe(true)
+  expect(startsWithHiddenCode('( /* a */ # b\n /*M!100100 delete from t */ select 1)')).toBe(true)
+  expect(startsWithHiddenCode('select /*!40001 SQL_NO_CACHE */ * from t')).toBe(false)
+  expect(startsWithHiddenCode("/* !x */ select '/*!80000 x */'")).toBe(false)
+})
+
+it('sqlTokens', () => {
+  const words = (s: string) => [...sqlTokens(s, { brackets: true })].filter((t) => t.kind === 'word').map((t) => t.text)
+  expect(words(`select [update], "delete", 'insert', @drop, a.b1 -- create\n from #t where x=1or y=0xff`)).toEqual([
+    'select',
+    '@drop',
+    'a',
+    'b1',
+    'from',
+    '#t',
+    'where',
+    'x',
+    'or',
+    'y',
+  ])
+  expect(words('select 1update t')).toEqual(['select', 'update', 't'])
+  expect([...sqlTokens('select 1.5e3, 2')].map((t) => t.text)).toEqual(['select', '1.5e3', ',', '2'])
 })
 
 it('splitQualified', () => {

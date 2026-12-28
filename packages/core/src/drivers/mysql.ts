@@ -6,7 +6,7 @@ import mysql, {
   type QueryError,
 } from 'mysql2'
 import { dialects } from '../edit.ts'
-import { splitQualified, splitSQL } from '../sqlsplit.ts'
+import { splitQualified, splitSQL, startsWithHiddenCode } from '../sqlsplit.ts'
 import { type Cell, type Column, type Driver, emptyResult, errorMessage, type Result, type TreeNode } from '../types.ts'
 import {
   column,
@@ -258,6 +258,7 @@ const systemSchemas = `('mysql', 'information_schema', 'performance_schema', 'sy
 
 class MySQLEngine implements SqlEngine {
   readonly dialect = dialects.mysql
+  readonly syntax = { mysql: true }
   readonly pool: Queryer
   private p: mysql.Pool
   private ready = new WeakSet<PoolConnection>()
@@ -273,7 +274,12 @@ class MySQLEngine implements SqlEngine {
   }
 
   split(script: string): string[] {
-    return splitSQL(script, { mysql: true })
+    return splitSQL(script, this.syntax)
+  }
+
+  /** The server refuses writes itself; a hidden first word could switch that off. */
+  writes(stmt: string): boolean {
+    return startsWithHiddenCode(stmt)
   }
 
   close(): Promise<void> {

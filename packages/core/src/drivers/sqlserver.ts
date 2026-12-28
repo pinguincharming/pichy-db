@@ -194,6 +194,7 @@ type TdsConnection = { reset(cb: (err?: Error) => void): void; close(): void }
 
 class SQLServerEngine implements SqlEngine {
   readonly dialect = dialects.sqlserver
+  readonly syntax = { brackets: true }
   readonly pool: Queryer
 
   constructor(private p: sql.ConnectionPool) {

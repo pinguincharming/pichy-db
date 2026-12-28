@@ -122,6 +122,7 @@ const sqliteArg = (v: Cell): SQLInputValue => (typeof v === 'boolean' ? (v ? 1 :
  */
 class SQLiteEngine implements SqlEngine {
   readonly dialect = dialects.sqlite
+  readonly syntax = { sqlite: true }
   readonly pool: Queryer
 
   constructor(private db: DatabaseSync) {
@@ -129,7 +130,7 @@ class SQLiteEngine implements SqlEngine {
   }
 
   split(script: string): string[] {
-    return splitSQL(script, { brackets: true })
+    return splitSQL(script, this.syntax)
   }
 
   async close() {

@@ -2,7 +2,7 @@
 // SQL Server). What differs between them lives in a SqlEngine.
 
 import { buildEdit, checkAffected, editInfoFor, editSummary, type SqlDialect, singleTableSelect } from '../edit.ts'
-import { firstKeyword } from '../sqlsplit.ts'
+import { firstKeyword, type SplitOptions } from '../sqlsplit.ts'
 import {
   type Cell,
   type Changes,
@@ -58,8 +58,11 @@ export interface SqlEngine {
   readonly dialect: SqlDialect
   /** Any connection from the pool, for catalog queries. */
   readonly pool: Queryer
+  readonly syntax: SplitOptions
   /** Turns a script into statements. */
   split(script: string): string[]
+  /** Whether a statement that starts like a read may still write. Checked on read-only connections. */
+  writes?(stmt: string): boolean
   tree(): Promise<TreeNode[]>
   /**
    * Finds the table or view a user named, quoted or not, and returns its
@@ -158,13 +161,18 @@ export class SqlDB implements Driver {
     return out
   }
 
+  private refuses(stmt: string): boolean {
+    if (!this.readOnly) return false
+    return !readKeywords.includes(firstKeyword(stmt, this.eng.syntax)) || !!this.eng.writes?.(stmt)
+  }
+
   private async run(session: Session, stmt: string, limit: number, signal?: AbortSignal): Promise<Result> {
     const r = emptyResult({ statement: stmt })
     const start = performance.now()
-    const kw = firstKeyword(stmt)
+    const kw = firstKeyword(stmt, this.eng.syntax)
     try {
       if (signal?.aborted) throw new Error('canceled')
-      if (this.readOnly && !readKeywords.includes(kw)) throw new ReadOnlyError()
+      if (this.refuses(stmt)) throw new ReadOnlyError()
       if (rowKeywords.includes(kw) || kw.startsWith('sp_')) {
         const got = await session.rows(stmt, limit, signal)
         r.columns = got.columns
@@ -207,7 +215,7 @@ export class SqlDB implements Driver {
     const stmts = this.eng.split(q)
     const stmt = stmts[0]
     if (stmt === undefined) throw new Error('nothing to explain')
-    if (this.readOnly && analyze && !readKeywords.includes(firstKeyword(stmt))) {
+    if (analyze && this.refuses(stmt)) {
       return [emptyResult({ title: 'Plan', statement: stmt, error: readOnlyMessage })]
     }
     const start = performance.now()

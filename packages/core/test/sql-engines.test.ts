@@ -474,6 +474,53 @@ for (const c of cases) {
   })
 }
 
+describe('mysql only', () => {
+  let container: StartedMySqlContainer
+  let url: string
+  let d: Driver
+
+  async function must(q: string, db = d, limit = 0): Promise<Result[]> {
+    const res = await db.query('', q, limit)
+    for (const r of res) if (r.error) throw new Error(`${r.statement}: ${r.error}`)
+    return res
+  }
+
+  beforeAll(async () => {
+    container = await new MySqlContainer('mysql:8.4').withDatabase('shop').start()
+    url = container.getConnectionUri()
+    d = await openMySQL(url, false)
+    await must(
+      "create table users (id int primary key, name varchar(50)); insert into users values (1, 'a'), (2, 'b'), (3, 'c')",
+    )
+  }, 120_000)
+
+  afterAll(async () => {
+    await d?.close()
+    await container?.stop()
+  }, 60_000)
+
+  it('shows the rows of a select after a # comment', async () => {
+    expect((await must('# all users\nselect id from users'))[0]?.rows).toHaveLength(3)
+  })
+
+  it('keeps read-only on when a comment hides code', async () => {
+    const ro = await openMySQL(url, true)
+    try {
+      for (const q of [
+        '/*!80000 set session transaction_read_only = 0, @x = */ (select 1)',
+        '/*!80000 delete from users where id in */ (select 1)',
+      ]) {
+        expect((await ro.query('', q, 0))[0]?.error, q).toBe('this connection is read-only')
+      }
+      await must('select /*!40001 SQL_NO_CACHE */ id as `update` from users # delete', ro)
+      await must('with x as (select 1 as a) select * from x', ro)
+      expect((await must('select count(*) from users'))[0]?.rows).toEqual([['3']])
+    } finally {
+      await ro.close()
+    }
+  })
+})
+
 describe.skipIf(process.env.SKIP_SQLSERVER === '1')('sqlserver only', () => {
   let container: StartedMSSQLServerContainer
   let d: Driver
@@ -498,6 +545,16 @@ describe.skipIf(process.env.SKIP_SQLSERVER === '1')('sqlserver only', () => {
     await d?.close()
     await container?.stop()
   }, 60_000)
+
+  it('creates a procedure with its whole body and runs none of it', async () => {
+    await must('create table logs (id int); insert into logs values (1), (2), (3)')
+    await must(`create procedure purge as
+      delete from logs where id < 2;
+      delete from logs;`)
+    expect((await must('select count(*) from logs'))[0]?.rows).toEqual([['3']])
+    await must('exec purge')
+    expect((await must('select count(*) from logs'))[0]?.rows).toEqual([['0']])
+  })
 
   it('edits the database the rows came from', async () => {
     for (const db of ['prod', 'staging']) {

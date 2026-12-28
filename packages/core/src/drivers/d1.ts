@@ -2,7 +2,7 @@
 // edits match the SQLite driver; only the transport differs.
 
 import { dialects } from '../edit.ts'
-import { splitQualified, splitSQL } from '../sqlsplit.ts'
+import { mainVerb, splitQualified, splitSQL } from '../sqlsplit.ts'
 import type { Cell, Driver, Result, TreeNode } from '../types.ts'
 import { emptyResult, errorMessage } from '../types.ts'
 import {
@@ -123,6 +123,7 @@ export async function openD1(url: string, readOnly: boolean, fetcher?: typeof fe
 /** D1 has one schema, main. Every request is independent, so a session is just the client. */
 class D1Engine implements SqlEngine {
   readonly dialect = dialects.sqlite
+  readonly syntax = { sqlite: true }
   readonly pool: Queryer
 
   constructor(private client: D1Client) {
@@ -130,7 +131,12 @@ class D1Engine implements SqlEngine {
   }
 
   split(script: string): string[] {
-    return splitSQL(script, { brackets: true })
+    return splitSQL(script, this.syntax)
+  }
+
+  /** D1 has no read-only mode, and SQLite takes "with x as (...) delete from t". */
+  writes(stmt: string): boolean {
+    return ['insert', 'update', 'delete', 'replace'].includes(mainVerb(stmt, this.syntax))
   }
 
   async close() {}

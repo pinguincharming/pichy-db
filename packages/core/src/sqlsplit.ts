@@ -1,14 +1,47 @@
 // Splitting scripts into statements, and other small SQL text helpers.
 
+/** Which database's syntax the text is in. Nothing set means Postgres. */
 export type SplitOptions = {
   /** Backtick identifiers, backslash escapes in strings, # comments. */
   mysql?: boolean
   /** T-SQL [identifiers]. */
   brackets?: boolean
+  /** [identifiers] and `identifiers`. */
+  sqlite?: boolean
 }
 
 const isSpace = (c: string | undefined) => c !== undefined && /\s/u.test(c)
 const isIdent = (c: string | undefined) => c !== undefined && /[\p{L}\p{N}_]/u.test(c)
+const isPostgres = (o: SplitOptions) => !o.mysql && !o.brackets && !o.sqlite
+
+/** The comment, string or quoted name that starts at i, with the index of its last character. */
+function spanAt(s: string[], i: number, o: SplitOptions): { kind: 'comment' | 'string' | 'name'; end: number } | null {
+  const c = s[i]
+  if ((c === '-' && s[i + 1] === '-') || (o.mysql && c === '#')) {
+    let end = i
+    while (end < s.length && s[end] !== '\n') end++
+    return { kind: 'comment', end }
+  }
+  if (c === '/' && s[i + 1] === '*') {
+    return { kind: 'comment', end: skipBlockComment(s, i, isPostgres(o) || !!o.brackets) }
+  }
+  if (c === "'") {
+    const escapes = !!o.mysql || (isPostgres(o) && (s[i - 1] === 'E' || s[i - 1] === 'e') && !isIdent(s[i - 2]))
+    return { kind: 'string', end: skipQuoted(s, i, "'", escapes) }
+  }
+  if (c === '"') return { kind: o.mysql ? 'string' : 'name', end: skipQuoted(s, i, '"', !!o.mysql) }
+  if ((o.mysql || o.sqlite) && c === '`') return { kind: 'name', end: skipQuoted(s, i, '`', false) }
+  if (o.brackets && c === '[') return { kind: 'name', end: skipQuoted(s, i, ']', false) }
+  if (o.sqlite && c === '[') {
+    const end = s.indexOf(']', i)
+    return { kind: 'name', end: end < 0 ? s.length : end }
+  }
+  if (isPostgres(o) && c === '$' && !isIdent(s[i - 1])) {
+    const tag = dollarTag(s, i)
+    if (tag) return { kind: 'string', end: skipDollarBody(s, i, tag) }
+  }
+  return null
+}
 
 /**
  * Splits a script on top-level semicolons. Semicolons inside quotes, quoted
@@ -28,31 +61,15 @@ export function splitSQL(script: string, o: SplitOptions = {}): string[] {
   }
 
   for (let i = 0; i < s.length; i++) {
-    const c = s[i]
-    if ((c === '-' && s[i + 1] === '-') || (o.mysql && c === '#')) {
-      while (i < s.length && s[i] !== '\n') i++
-    } else if (c === '/' && s[i + 1] === '*') {
-      i = skipBlockComment(s, i)
-    } else if (c === "'") {
-      const escapes = !!o.mysql || (i > 0 && (s[i - 1] === 'E' || s[i - 1] === 'e') && !isIdent(s[i - 2]))
-      i = skipQuoted(s, i, "'", escapes)
-      hasCode = true
-    } else if (c === '"') {
-      i = skipQuoted(s, i, '"', !!o.mysql)
-      hasCode = true
-    } else if (o.mysql && c === '`') {
-      i = skipQuoted(s, i, '`', false)
-      hasCode = true
-    } else if (o.brackets && c === '[') {
-      i = skipQuoted(s, i, ']', false)
-      hasCode = true
-    } else if (!o.mysql && !o.brackets && c === '$') {
-      const tag = dollarTag(s, i)
-      if (tag) i = skipDollarBody(s, i, tag)
-      hasCode = true
-    } else if (c === ';') {
+    const span = spanAt(s, i, o)
+    if (span) {
+      i = span.end
+      if (span.kind !== 'comment') hasCode = true
+    } else if (s[i] === ';') {
+      // SQL Server takes everything after "create procedure" as its body, up to the end of the batch.
+      if (o.brackets && startsModule(s.slice(start, i).join(''))) break
       flush(i)
-    } else if (!isSpace(c)) {
+    } else if (!isSpace(s[i])) {
       hasCode = true
     }
   }
@@ -60,11 +77,59 @@ export function splitSQL(script: string, o: SplitOptions = {}): string[] {
   return out
 }
 
-/** Returns the index of the closing '/'. Postgres block comments nest. */
-function skipBlockComment(s: string[], i: number): number {
+/** Whether a T-SQL statement creates or alters something with a body of several statements. */
+function startsModule(stmt: string): boolean {
+  const words: string[] = []
+  for (const t of sqlTokens(stmt, { brackets: true })) {
+    words.push(t.kind === 'word' ? t.text : '')
+    if (words.length === 4) break
+  }
+  return /^(?:create|alter|create or alter) (?:proc|procedure|function|trigger)\b/.test(words.join(' '))
+}
+
+export type SqlToken = { kind: 'word' | 'name' | 'string' | 'number' | 'mark'; text: string }
+
+/**
+ * Cuts a statement into tokens and leaves out comments. Words come in lower case, quoted names and strings as
+ * written, so a column called "update" is not taken for the keyword.
+ */
+export function* sqlTokens(stmt: string, o: SplitOptions = {}): Generator<SqlToken> {
+  const s = [...stmt]
+  // Outside Postgres @x is a variable and #x a temp table, so they belong to the word.
+  const isWord = (c: string | undefined) => isIdent(c) || c === '$' || (!isPostgres(o) && (c === '@' || c === '#'))
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i] as string
+    const span = spanAt(s, i, o)
+    if (span) {
+      if (span.kind !== 'comment') yield { kind: span.kind, text: s.slice(i, span.end + 1).join('') }
+      i = span.end
+    } else if (/\d/.test(c)) {
+      // T-SQL reads "1update" as 1 and update, so a number ends where it stops being one.
+      const text = /^(?:0x[\da-f]*|\d+(?:\.\d*)?(?:e[+-]?\d+)?)/i.exec(s.slice(i, i + 100).join(''))?.[0] ?? c
+      yield { kind: 'number', text }
+      i += text.length - 1
+    } else if (isWord(c)) {
+      let end = i
+      while (isWord(s[end + 1])) end++
+      yield {
+        kind: 'word',
+        text: s
+          .slice(i, end + 1)
+          .join('')
+          .toLowerCase(),
+      }
+      i = end
+    } else if (!isSpace(c)) {
+      yield { kind: 'mark', text: c }
+    }
+  }
+}
+
+/** Returns the index of the closing '/'. Block comments nest in Postgres and SQL Server, not in MySQL and SQLite. */
+function skipBlockComment(s: string[], i: number, nested: boolean): number {
   let depth = 0
   for (; i < s.length; i++) {
-    if (s[i] === '/' && s[i + 1] === '*') {
+    if (s[i] === '/' && s[i + 1] === '*' && (nested || depth === 0)) {
       depth++
       i++
     } else if (s[i] === '*' && s[i + 1] === '/') {
@@ -105,22 +170,45 @@ function skipDollarBody(s: string[], i: number, tag: string): number {
 }
 
 /** The first word of a statement in lower case, after leading comments and opening parentheses. */
-export function firstKeyword(stmt: string): string {
+export function firstKeyword(stmt: string, o: SplitOptions = {}): string {
+  for (const t of sqlTokens(stmt, o)) {
+    if (t.kind === 'mark' && t.text === '(') continue
+    return t.kind === 'word' ? t.text : ''
+  }
+  return ''
+}
+
+/**
+ * Whether a MySQL statement starts with a comment that MySQL runs as code, such as
+ * /*!80000 delete from t where id in *\/ (select 1). Its first word is then not what the server sees.
+ */
+export function startsWithHiddenCode(stmt: string): boolean {
   const s = [...stmt]
   for (let i = 0; i < s.length; i++) {
-    const c = s[i]
-    if (isSpace(c) || c === '(') continue
-    if (c === '-' && s[i + 1] === '-') {
-      while (i < s.length && s[i] !== '\n') i++
-      continue
-    }
-    if (c === '/' && s[i + 1] === '*') {
-      i = skipBlockComment(s, i)
-      continue
-    }
-    let j = i
-    while (j < s.length && isIdent(s[j])) j++
-    return s.slice(i, j).join('').toLowerCase()
+    if (isSpace(s[i]) || s[i] === '(') continue
+    const span = spanAt(s, i, { mysql: true })
+    if (span?.kind !== 'comment') return false
+    if (/^\/\*M?!/i.test(s.slice(i, i + 4).join(''))) return true
+    i = span.end
+  }
+  return false
+}
+
+/** The verb of a WITH statement, after its list of queries, or the first word of any other statement. */
+export function mainVerb(stmt: string, o: SplitOptions = {}): string {
+  const first = firstKeyword(stmt, o)
+  if (first !== 'with') return first
+  let depth = 0
+  let name = false // the next word names a query
+  for (const t of sqlTokens(stmt, o)) {
+    if (t.text === '(' && t.kind === 'mark') depth++
+    else if (t.text === ')' && t.kind === 'mark') depth--
+    else if (depth) continue
+    else if (t.kind === 'word' && (t.text === 'with' || t.text === 'recursive') && !name) name = true
+    else if (t.kind === 'word' && t.text === 'recursive') continue
+    else if (t.text === ',' && t.kind === 'mark') name = true
+    else if (name) name = false
+    else if (t.kind === 'word' && !['as', 'not', 'materialized'].includes(t.text)) return t.text
   }
   return ''
 }
