@@ -25,6 +25,7 @@ import { serve } from '@hono/node-server'
 import { createApp } from './app.ts'
 import { Codes } from './codes.ts'
 import { runMcp } from './mcp.ts'
+import { stopWithParent } from './parent.ts'
 
 declare const __VERSION__: string | undefined
 const version = typeof __VERSION__ === 'string' ? __VERSION__ : 'dev'
@@ -247,7 +248,12 @@ function webDir(): string | undefined {
 async function serveCmd(args: string[]) {
   const { values } = parseArgs({
     args,
-    options: { addr: { type: 'string', default: defaultAddr }, 'no-browser': { type: 'boolean', default: false } },
+    options: {
+      addr: { type: 'string', default: defaultAddr },
+      'no-browser': { type: 'boolean', default: false },
+      // Only for the desktop app: without a stdin that stays open the server would stop at once.
+      'stop-with-parent': { type: 'boolean', default: false },
+    },
   })
   const { host, port } = splitAddr(String(values.addr))
   const loopback = host === 'localhost' || host === '::1' || (isIP(host) === 4 && host.startsWith('127.'))
@@ -291,12 +297,14 @@ async function serveCmd(args: string[]) {
   }
 
   const stop = async () => {
+    setTimeout(() => process.exit(0), 3_000) // a query that is still running must not hold it up
     server.close()
     await dbs.closeAll()
     process.exit(0)
   }
   process.on('SIGINT', stop)
   process.on('SIGTERM', stop)
+  if (values['stop-with-parent']) stopWithParent(stop)
 }
 
 function openBrowser(url: string) {

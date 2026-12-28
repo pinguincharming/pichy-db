@@ -21,7 +21,16 @@ fn stop_server(app: &AppHandle) {
 /// Asks to install a newer release from GitHub. Quietly does nothing when
 /// offline or already up to date.
 async fn check_for_update(app: AppHandle) {
-    let Ok(updater) = app.updater() else { return };
+    // On Windows the updater ends the app itself, without RunEvent::Exit.
+    let handle = app.clone();
+    let updater = app
+        .updater_builder()
+        .on_before_exit(move || {
+            stop_server(&handle);
+            handle.cleanup_before_exit();
+        })
+        .build();
+    let Ok(updater) = updater else { return };
     let Ok(Some(update)) = updater.check().await else { return };
     let text = format!(
         "Pichy DB {} is out (you have {}). Install it and restart now?",
@@ -78,7 +87,8 @@ fn tool_path() -> String {
     std::env::var("PATH").unwrap_or_default()
 }
 
-/// The server prints "Pichy DB <version> running at http://127.0.0.1:<port> (...)".
+/// The server prints "Pichy DB <version> running at http://127.0.0.1:<port>/#code=<code> (...)".
+/// The page signs in with the code, which works once.
 fn server_url(line: &str) -> Option<Url> {
     let start = line.find("http://")?;
     let url = line[start..].split_whitespace().next()?;
@@ -131,6 +141,8 @@ fn main() {
                     // Not 7789, the default of `pichy-db serve`. A taken port falls back to a free one.
                     "127.0.0.1:7791".into(),
                     "--no-browser".into(),
+                    // Also after a crash or a force quit, when nothing here can stop it.
+                    "--stop-with-parent".into(),
                 ])
                 .env("PATH", tool_path())
                 .spawn()?;
@@ -177,4 +189,16 @@ fn main() {
             stop_server(handle);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::server_url;
+
+    #[test]
+    fn reads_the_link_the_server_prints() {
+        let line = "Pichy DB 0.8.0 running at http://127.0.0.1:7791/#code=aB3_-x (Ctrl+C to stop)\n";
+        assert_eq!(server_url(line).unwrap().as_str(), "http://127.0.0.1:7791/#code=aB3_-x");
+        assert!(server_url("Error: no port").is_none());
+    }
 }
