@@ -277,7 +277,7 @@ repo, `pnpm cli <command>` works too.
 | Tool               | What it does                                                                 |
 | ------------------ | ---------------------------------------------------------------------------- |
 | `list_connections` | Saved connections (names and kinds, never URLs or passwords)                 |
-| `add_connection`   | Save a new connection after testing it                                       |
+| `add_connection`   | Save a new connection after testing it, read-only unless asked otherwise     |
 | `list_objects`     | Schemas and tables, or databases and collections                             |
 | `describe`         | Columns, indexes, constraints, or inferred Mongo fields                      |
 | `query`            | Run a query with an optional history title (100 rows by default, up to 1000) |
@@ -309,6 +309,9 @@ claude mcp add pichy-db -- "/Applications/Pichy DB.app/Contents/MacOS/node" \
 > **Agents can write.** The `query` tool runs whatever it is given, including `UPDATE`, `DELETE` and `drop()`. Mark a
 > connection read-only (in the UI or with `conn add --read-only`) for anything you do not want an agent to change. For a
 > hard guarantee, connect with a database user that only has read access.
+>
+> A connection an agent adds is read-only unless it asks for `readOnly: false`. That is refused for a database that you
+> saved as read-only: allow writes in the app first.
 
 ## Where things are stored
 

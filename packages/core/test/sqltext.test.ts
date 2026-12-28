@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { buildEdit, dialects, editInfoFor, editSummary, readsTablesOnce, singleTableSelect } from '../src/edit.ts'
 import { isLocalTarget, sameServer } from '../src/localtarget.ts'
+import { sameTarget } from '../src/sametarget.ts'
 import {
   firstKeyword,
   mainVerb,
@@ -10,6 +11,7 @@ import {
   sqlTokens,
   startsWithHiddenCode,
 } from '../src/sqlsplit.ts'
+import type { Kind } from '../src/types.ts'
 
 describe('splitSQL', () => {
   const cases: [string, string, string[]][] = [
@@ -154,6 +156,20 @@ it('sameServer', () => {
   expect(same('postgres://localhost:5433/app', 'postgres://localhost/app')).toBe(false)
   expect(same('postgres://db1.example/app', 'postgres://db2.example/app')).toBe(false)
   expect(sameServer({ url: 'mongodb://a:1,b:2/x', kind: 'mongo' }, { url: 'mongodb://b:2', kind: 'mongo' })).toBe(true)
+})
+
+it('sameTarget', () => {
+  const same = (kind: Kind, a: string, b: string) => sameTarget({ kind, url: a }, { kind, url: b })
+  expect(
+    same('postgres', 'postgres://ro:x@db.example/app', 'postgres://admin@DB.example:5432/app?sslmode=require'),
+  ).toBe(true)
+  expect(same('postgres', 'postgres://ro@db.example/app', 'postgres://ro@db.example/other')).toBe(false)
+  expect(same('postgres', 'postgres://app@localhost', 'postgres://x:y@127.0.0.1/app')).toBe(true)
+  // These can name another database in a query.
+  expect(same('mysql', 'mysql://ro@db.example/app', 'mysql://root@db.example/other')).toBe(true)
+  expect(same('mongo', 'mongodb://db.example/app', 'mongodb://db.example:27018/app')).toBe(false)
+  expect(same('d1', 'd1://t1@acc/db', 'd1://t2@acc/db')).toBe(true)
+  expect(sameTarget({ kind: 'mysql', url: 'mysql://h/a' }, { kind: 'postgres', url: 'postgres://h/a' })).toBe(false)
 })
 
 it('singleTableSelect', () => {

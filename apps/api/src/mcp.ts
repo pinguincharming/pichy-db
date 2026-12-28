@@ -9,6 +9,7 @@ import {
   openDriver,
   type Result,
   type Store,
+  sameTarget,
   suggestTitle,
 } from '@app/core'
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
@@ -116,21 +117,33 @@ export function createMcpServer(store: Store, dbs: Manager, version: string) {
       description:
         'Save a new connection. The URL starts with postgres://, mysql:// (also MariaDB), sqlserver://, sqlite: ' +
         '(e.g. sqlite:///path/app.db), mongodb:// or mongodb+srv://, redis:// (rediss:// for TLS), ' +
-        'd1://<api token>@<account id>/<database id> for Cloudflare D1, or s3://<access key>:<secret key>@<bucket> for object storage.',
+        'd1://<api token>@<account id>/<database id> for Cloudflare D1, or s3://<access key>:<secret key>@<bucket> for object storage. ' +
+        'The connection is read-only unless readOnly is false. Only the user can make a database writable that is saved as read-only.',
       inputSchema: {
         name: z.string().describe('a short unique name for the connection'),
         url: z.string().describe('connection URL, e.g. postgres://user:pass@localhost:5432/app'),
-        readOnly: z.boolean().optional().describe('refuse writes on this connection'),
+        readOnly: z.boolean().default(true).describe('refuse writes on this connection; false allows them'),
       },
     },
     async ({ name, url, readOnly }) => {
       try {
-        const d = await openDriver({ kind: kindFromURL(url), url: url.trim(), readOnly: !!readOnly }).catch((e) => {
+        const kind = kindFromURL(url)
+        const locked = readOnly
+          ? undefined
+          : store.conns().find((c) => c.readOnly && sameTarget(c, { kind, url: url.trim() }))
+        if (locked) {
+          throw new Error(
+            `not saved: ${JSON.stringify(locked.name)} is a read-only connection to the same database. Add this one with readOnly, or ask the user to allow writes in Pichy DB.`,
+          )
+        }
+        const d = await openDriver({ kind, url: url.trim(), readOnly }).catch((e) => {
           throw new Error(`could not connect, nothing saved: ${errorMessage(e)}`)
         })
         await d.close()
-        const saved = store.save({ name, url, readOnly: !!readOnly })
-        return text(`saved ${saved.kind} connection ${JSON.stringify(saved.name)} (id ${saved.id})`)
+        const saved = store.save({ name, url, readOnly })
+        return text(
+          `saved ${saved.readOnly ? 'read-only ' : ''}${saved.kind} connection ${JSON.stringify(saved.name)} (id ${saved.id})`,
+        )
       } catch (e) {
         return fail(e)
       }

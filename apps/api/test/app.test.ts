@@ -1,6 +1,7 @@
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Jobs } from '@app/api'
 import { Manager, Store } from '@app/core'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -157,6 +158,48 @@ describe('mcp', () => {
       ])
     } finally {
       await client.close()
+    }
+  })
+
+  it('adds connections read-only and never makes a read-only database writable', async () => {
+    const { store, dbs } = setup()
+    const file = join(store.dir, 'app.db')
+    const db = new DatabaseSync(file)
+    db.exec("create table people (id integer primary key, name text); insert into people values (1, 'ann')")
+    db.close()
+    linkSync(file, join(store.dir, 'other-name.db'))
+    const client = new Client({ name: 'test', version: '1' })
+    const [a, b] = InMemoryTransport.createLinkedPair()
+    await createMcpServer(store, dbs, 'test').connect(a)
+    await client.connect(b)
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await client.callTool({ name, arguments: args })
+      return `${res.isError ? 'error: ' : ''}${(res.content as { text: string }[])[0]?.text}`
+    }
+    try {
+      expect(await call('add_connection', { name: 'one', url: `sqlite:${file}` })).toMatch(/^saved read-only sqlite/)
+      expect(await call('query', { connection: 'one', query: "update people set name = 'x'" })).toContain('read-only')
+      for (const path of [
+        file,
+        join(store.dir, 'other-name.db'),
+        join(store.dir, '..', basename(store.dir), 'app.db'),
+      ]) {
+        expect(await call('add_connection', { name: 'two', url: `sqlite:${path}`, readOnly: false })).toMatch(
+          /^error: not saved: "one" is a read-only connection/,
+        )
+      }
+      expect(store.conns()).toHaveLength(1)
+
+      // A database of its own may be writable when the agent asks for it.
+      const own = join(store.dir, 'own.db')
+      new DatabaseSync(own).exec('create table t (a int)')
+      expect(await call('add_connection', { name: 'own', url: `sqlite:${own}`, readOnly: false })).toMatch(
+        /^saved sqlite/,
+      )
+      expect(await call('query', { connection: 'own', query: 'insert into t values (1)' })).not.toContain('error')
+    } finally {
+      await client.close()
+      await dbs.closeAll()
     }
   })
 
