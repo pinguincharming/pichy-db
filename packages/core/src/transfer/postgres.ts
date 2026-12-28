@@ -2,10 +2,13 @@
 // must be on PATH.
 
 import { spawn, spawnSync } from 'node:child_process'
+import { randomInt } from 'node:crypto'
+import { once } from 'node:events'
 import { createInterface } from 'node:readline'
-import type { Readable, Writable } from 'node:stream'
+import { PassThrough, type Readable, type Writable } from 'node:stream'
 import pg from 'pg'
 import { pgConfig, pgError } from '../drivers/postgres.ts'
+import { sameServer } from '../localtarget.ts'
 import type { CopyOptions, CopyReport, Log } from './types.ts'
 
 const quoteIdent = (s: string) => `"${s.replaceAll('"', '""')}"`
@@ -46,8 +49,11 @@ function runTool(t: Tool, log: Log, warnings: string[], signal?: AbortSignal) {
   child.on('error', () => {}) // reported through the exit promise
   if (t.stdin && child.stdin) t.stdin.pipe(child.stdin)
   if (t.stdout && t.stdout !== 'pipe' && child.stdout) child.stdout.pipe(t.stdout, { end: false })
+  // pg_restore says this last, when it read the whole dump and only skipped what the target refused.
+  let finished = false
   const lines = createInterface({ input: child.stderr as Readable })
   lines.on('line', (raw) => {
+    if (raw.includes('errors ignored on restore')) finished = true
     const line = raw.startsWith(`${t.name}: `) ? raw.slice(t.name.length + 2) : raw
     if (isPgWarning(line) || line.includes('ERROR:  ')) warnings.push(line)
     log(`${t.name}: ${line}`)
@@ -59,16 +65,17 @@ function runTool(t: Tool, log: Log, warnings: string[], signal?: AbortSignal) {
     })
     child.on('error', reject)
   })
-  return { child, exit }
+  exit.catch(() => {}) // the caller may stop before it waits for the exit
+  return { child, exit, finished: () => finished }
 }
 
 /**
  * pg_restore and psql exit 1 when they skipped statements the target refused
  * ("errors ignored on restore"); everything else went in.
  */
-function checkExit(name: string, code: number, warnings: string[]) {
+function checkExit(name: string, code: number, warnings: string[], finished = true) {
   if (code === 0) return
-  if (code === 1 && warnings.length && name !== 'pg_dump') return
+  if (code === 1 && warnings.length && name !== 'pg_dump' && finished) return
   throw new Error(`${name} failed with exit code ${code} (see the log)`)
 }
 
@@ -81,6 +88,48 @@ async function connect(url: string): Promise<pg.Client> {
     throw e
   }
   return c
+}
+
+async function connectAs(who: 'source' | 'target', url: string): Promise<pg.Client> {
+  try {
+    return await connect(url)
+  } catch (e) {
+    throw new Error(`${who}: ${pgError(e)}`)
+  }
+}
+
+/**
+ * Whether both URLs reach the same database, under whatever host name or user. The target holds an advisory
+ * lock for a moment and the source looks for it, so nothing is written on either side.
+ */
+async function sameDatabase(srcURL: string, dstURL: string): Promise<boolean> {
+  const src = await connectAs('source', srcURL)
+  try {
+    const dst = await connectAs('target', dstURL)
+    try {
+      const key = [randomInt(1, 2 ** 31), randomInt(1, 2 ** 31)]
+      await dst.query('begin')
+      await dst.query('select pg_advisory_xact_lock($1::int, $2::int)', key)
+      const r = await src.query<{ same: boolean }>(
+        `select exists (select 1 from pg_locks where locktype = 'advisory' and objsubid = 2
+          and classid::bigint = $1 and objid::bigint = $2
+          and database = (select oid from pg_database where datname = current_database())) as same`,
+        key,
+      )
+      return r.rows[0]?.same ?? false
+    } catch {
+      // A server without pg_locks: all that is left is to compare the addresses.
+      const name = (url: string) => new URL(url).pathname
+      return (
+        sameServer({ kind: 'postgres', url: srcURL }, { kind: 'postgres', url: dstURL }) &&
+        name(srcURL) === name(dstURL)
+      )
+    } finally {
+      await dst.end().catch(() => {})
+    }
+  } finally {
+    await src.end().catch(() => {})
+  }
 }
 
 /**
@@ -118,12 +167,7 @@ export async function ensureDatabase(url: string, log: Log) {
 /** Empties the listed tables that exist in the target. */
 async function truncateExisting(url: string, tables: string[], log: Log) {
   if (!tables.length) return
-  let c: pg.Client
-  try {
-    c = await connect(url)
-  } catch (e) {
-    throw new Error(`target: ${pgError(e)}`)
-  }
+  const c = await connectAs('target', url)
   try {
     const existing: string[] = []
     for (const t of tables) {
@@ -142,21 +186,17 @@ async function truncateExisting(url: string, tables: string[], log: Log) {
   }
 }
 
+type Table = { schema: string; name: string; ref: string }
+
 /**
- * The source's tables, so a data-only copy can empty the target's copies
- * first. Tables owned by an extension (e.g. PostGIS's spatial_ref_sys) are
- * left alone.
+ * The tables of a database, limited to the given schemas, so a data-only copy or import can empty the target's
+ * tables first. Tables owned by an extension (e.g. PostGIS's spatial_ref_sys) are left alone.
  */
-async function sourceTables(url: string, schemas: string[]): Promise<string[]> {
-  let c: pg.Client
+async function listTables(who: 'source' | 'target', url: string, schemas: string[]): Promise<Table[]> {
+  const c = await connectAs(who, url)
   try {
-    c = await connect(url)
-  } catch (e) {
-    throw new Error(`source: ${pgError(e)}`)
-  }
-  try {
-    const r = await c.query<{ t: string }>(
-      `select format('%I.%I', n.nspname, c.relname) as t
+    const r = await c.query<Table>(
+      `select n.nspname as schema, c.relname as name, format('%I.%I', n.nspname, c.relname) as ref
       from pg_class c join pg_namespace n on n.oid = c.relnamespace
       where c.relkind in ('r', 'p')
         and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg_toast%'
@@ -165,9 +205,9 @@ async function sourceTables(url: string, schemas: string[]): Promise<string[]> {
           and d.objid = c.oid and d.deptype = 'e')`,
       [schemas],
     )
-    return r.rows.map((x) => x.t)
+    return r.rows
   } catch (e) {
-    throw new Error(`list source tables: ${pgError(e)}`)
+    throw new Error(`list ${who} tables: ${pgError(e)}`)
   } finally {
     await c.end()
   }
@@ -179,7 +219,8 @@ function dumpArgs(src: string, opt: CopyOptions): string[] {
   const args = ['--format=custom', '--verbose', '--no-owner', '--no-privileges', `--dbname=${src}`]
   if (opt.mode === 'schema') args.push('--schema-only')
   if (opt.mode === 'data') args.push('--data-only')
-  for (const s of cleanSchemas(opt)) args.push(`--schema=${s}`)
+  // pg_dump reads a plain name as a pattern in lower case. Names with wildcards or quotes are patterns already.
+  for (const s of cleanSchemas(opt)) args.push(`--schema=${/[*?"]/.test(s) ? s : quoteIdent(s)}`)
   return args
 }
 
@@ -204,7 +245,10 @@ export async function copyPostgres(
   const src = libpqTarget(srcURL)
   const dst = libpqTarget(dstURL)
   await ensureDatabase(dstURL, log)
-  if (opt.mode === 'data') await truncateExisting(dstURL, await sourceTables(srcURL, cleanSchemas(opt)), log)
+  if (await sameDatabase(srcURL, dstURL)) {
+    throw new Error('source and target are the same database, nothing was changed')
+  }
+  const tables = opt.mode === 'data' ? await listTables('source', srcURL, cleanSchemas(opt)) : []
 
   const warnings: string[] = []
   log('starting pg_dump and pg_restore')
@@ -214,20 +258,55 @@ export async function copyPostgres(
     [],
     signal,
   )
+  const out = dump.child.stdout as Readable
+  // Node throws away what nobody read when a process exits, so the dump waits in a stream of its own.
+  const dumped = out.pipe(new PassThrough())
+  if (opt.mode === 'data') {
+    // The first bytes come when pg_dump has checked the versions and holds its snapshot and locks. Emptying the
+    // target only then means a dump that cannot start changes nothing.
+    await once(dumped, 'readable')
+    if (!dumped.readableLength) checkExit('pg_dump', await dump.exit, [])
+    try {
+      signal?.throwIfAborted()
+      await truncateExisting(
+        dstURL,
+        tables.map((t) => t.ref),
+        log,
+      )
+    } catch (e) {
+      out.destroy()
+      dump.child.kill()
+      throw e
+    }
+  }
   const restore = runTool(
-    {
-      name: 'pg_restore',
-      password: dst.password,
-      args: restoreArgs(dst.uri, opt, false),
-      stdin: dump.child.stdout ?? undefined,
-    },
+    { name: 'pg_restore', password: dst.password, args: restoreArgs(dst.uri, opt, false), stdin: dumped },
     log,
     warnings,
     signal,
   )
-  const [dumpCode, restoreCode] = await Promise.all([dump.exit, restore.exit])
+  // Without a reader pg_dump would wait for ever, with a transaction open on the source.
+  const stopDump = () => {
+    out.destroy()
+    setTimeout(() => dump.child.kill(), 5_000).unref()
+  }
+  let dumpDone = false
+  void dump.exit
+    .finally(() => {
+      dumpDone = true
+    })
+    .catch(() => {})
+  let cut = false
+  const restored = restore.exit.finally(() => {
+    cut = !dumpDone
+    if (cut) stopDump()
+  })
+  const [dumpCode, restoreCode] = await Promise.all([dump.exit, restored])
+  if (cut && dumpCode !== 0) {
+    throw new Error(`pg_restore stopped before it read everything: ${warnings.at(-1) ?? 'see the log'}`)
+  }
   checkExit('pg_dump', dumpCode, [])
-  checkExit('pg_restore', restoreCode, warnings)
+  checkExit('pg_restore', restoreCode, warnings, restore.finished())
   return { warnings }
 }
 
@@ -245,24 +324,32 @@ export async function dumpPostgres(url: string, opt: CopyOptions, out: Writable,
 }
 
 /**
- * Lists the tables whose rows a custom-format dump holds, from its table of
- * contents, e.g. "4279; 0 20820 TABLE DATA ev ev_site postgres".
+ * The tables whose rows a custom-format dump holds, from its table of contents, as "schema name owner", e.g.
+ * "4279; 0 20820 TABLE DATA ev ev_site postgres" gives "ev ev_site postgres".
  */
-function dumpTables(path: string): string[] {
+function dumpEntries(path: string): string[] {
   const r = spawnSync('pg_restore', ['--list', path], { encoding: 'utf8', maxBuffer: 256 << 20 })
   if (r.status !== 0) throw new Error(`read the dump's contents: ${r.stderr || 'pg_restore failed'}`)
-  const tables: string[] = []
-  for (const line of r.stdout.split('\n')) {
-    if (line.startsWith(';')) continue
-    const i = line.indexOf(' TABLE DATA ')
-    if (i < 0) continue
-    const f = line
-      .slice(i + 12)
-      .trim()
-      .split(/\s+/)
-    if (f.length >= 2 && f[0] && f[1]) tables.push(`${quoteIdent(f[0])}.${quoteIdent(f[1])}`)
+  const mark = ' TABLE DATA '
+  return r.stdout
+    .split(/\r?\n/)
+    .filter((line) => !line.startsWith(';') && line.includes(mark))
+    .map((line) => line.slice(line.indexOf(mark) + mark.length))
+}
+
+/**
+ * Finds the target's tables behind the dump entries. Names are not quoted there, so "public order items ann" can be
+ * "order items" of ann or "order" of "items ann". Only an owner of one word is a sure match; the rest is left alone.
+ */
+export function matchEntries(entries: string[], tables: Table[], unsure: (entry: string) => void): string[] {
+  const refs: string[] = []
+  for (const entry of entries) {
+    const found = tables.filter((t) => entry.startsWith(`${t.schema} ${t.name} `))
+    const sure = found.filter((t) => !entry.slice(`${t.schema} ${t.name} `.length).includes(' '))
+    if (sure[0] && sure.length === 1) refs.push(sure[0].ref)
+    else if (found.length) unsure(entry)
   }
-  return tables
+  return refs
 }
 
 /**
@@ -302,11 +389,20 @@ export async function restorePostgres(
   }
   needTool('pg_restore')
   const args = restoreArgs(dst.uri, opt, true)
-  if (opt.mode === 'data') await truncateExisting(url, dumpTables(path), log)
+  if (opt.mode === 'data') {
+    const entries = dumpEntries(path)
+    const tables = await listTables('target', url, cleanSchemas(opt))
+    const refs = matchEntries(entries, tables, (entry) => {
+      const line = `not emptied first, the table name in the dump is not clear: ${entry}`
+      warnings.push(line)
+      log(line)
+    })
+    await truncateExisting(url, refs, log)
+  }
   for (const s of cleanSchemas(opt)) args.push(`--schema=${s}`)
   args.push(path)
   log('restoring with pg_restore')
   const t = runTool({ name: 'pg_restore', password: dst.password, args }, log, warnings, signal)
-  checkExit('pg_restore', await t.exit, warnings)
+  checkExit('pg_restore', await t.exit, warnings, t.finished())
   return { warnings }
 }
