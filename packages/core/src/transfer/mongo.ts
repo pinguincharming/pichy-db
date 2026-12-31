@@ -11,16 +11,8 @@ import { open } from 'node:fs/promises'
 import type { Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createGunzip, createGzip } from 'node:zlib'
-import {
-  BSON,
-  type Collection,
-  type CreateIndexesOptions,
-  type Db,
-  type Document,
-  type IndexSpecification,
-  MongoBulkWriteError,
-} from 'mongodb'
-import { docEntries, isDoc, mongoClient, toNumber, typedRead, urlDatabase } from '../drivers/mongo.ts'
+import { BSON, type Collection, type Db, type Document, MongoBulkWriteError } from 'mongodb'
+import { docEntries, isDoc, mongoClient, typedRead, urlDatabase, withId } from '../drivers/mongo.ts'
 import { sameServer } from '../localtarget.ts'
 import { errorMessage } from '../types.ts'
 import type { CopyOptions, CopyReport, Log } from './types.ts'
@@ -29,7 +21,36 @@ const dumpMagic = 'altivola-db-mongo-dump'
 const oldDumpMagic = 'slimdb-mongo-dump'
 const batchSize = 1000
 
-const deserialize = (b: Uint8Array) => BSON.deserialize(b, typedRead) as Document
+const deserialize = (b: Uint8Array) => ordered(b, 0, BSON.deserialize(b, typedRead)) as Document
+
+const integer = /^\d+$/
+
+/**
+ * Turns a document with integer keys into a Map with the keys as they are stored: JavaScript moves "2" and "10" to the
+ * front of an object. value is what the bytes at that place were read as.
+ */
+function ordered(b: Uint8Array, at: number, value: unknown): unknown {
+  if (!hasIntegerKeys(value)) return value
+  const entries = [...BSON.onDemand.parseToElements(b, at)].map(([type, nameAt, nameSize, offset]) => {
+    const key = Buffer.from(b.buffer, b.byteOffset + nameAt, nameSize).toString()
+    const v = (value as Document)[key]
+    return [key, type === 3 || type === 4 ? ordered(b, offset, v) : v] as const
+  })
+  if (Array.isArray(value)) return entries.map(([, v]) => v)
+  return entries.some(([k]) => integer.test(k)) ? new Map(entries) : Object.fromEntries(entries)
+}
+
+/** Whether value or something in it has them. They come first in an object, so its first key tells. */
+function hasIntegerKeys(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasIntegerKeys)
+  if (!isDoc(value)) return false
+  const doc = value as Document
+  for (const key in doc) {
+    if (integer.test(key)) return true
+    break
+  }
+  return Object.values(doc).some(hasIntegerKeys)
+}
 
 /**
  * Whether both clients reach the same database, under whatever host name or user: a document written into a
@@ -111,10 +132,10 @@ async function copyCollection(
   const dst = await prepare(dstDB, name, options, opt, report, log)
   const batch = new Batch(dst, name, report, log)
   if (opt.mode !== 'schema') {
-    const cur = src.find({}, { ...typedRead, ...(signal ? { signal } : {}) })
+    const cur = src.find({}, { raw: true, ...(signal ? { signal } : {}) })
     try {
       for await (const doc of cur) {
-        await batch.add(doc, signal)
+        await batch.add(deserialize(doc as unknown as Uint8Array), signal)
       }
     } finally {
       await cur.close()
@@ -123,10 +144,15 @@ async function copyCollection(
   }
   let indexes = 0
   if (opt.mode !== 'data') {
-    const specs = await src.listIndexes(typedRead).toArray()
-    indexes = await createIndexes(dst, name, specs, report, log)
+    indexes = await createIndexes(dstDB, name, await listIndexes(src), report, log)
   }
   log(`${name}: ${batch.count} documents, ${indexes} indexes`)
+}
+
+/** The indexes of a collection, with the fields of each key in their order. */
+async function listIndexes(coll: Collection): Promise<Document[]> {
+  const raw = await coll.listIndexes({ raw: true }).toArray()
+  return raw.map((b) => deserialize(b as unknown as Uint8Array))
 }
 
 /** Replaces the target collection in all and schema mode, and empties it in data mode. */
@@ -175,7 +201,7 @@ class Batch {
   ) {}
 
   async add(doc: Document, signal?: AbortSignal) {
-    this.docs.push(doc)
+    this.docs.push(withId(doc))
     if (this.docs.length >= batchSize) {
       await this.flush()
       signal?.throwIfAborted()
@@ -217,13 +243,13 @@ class Batch {
   }
 }
 
-async function createIndexes(coll: Collection, name: string, specs: Document[], report: CopyReport, log: Log) {
+async function createIndexes(db: Db, name: string, specs: Document[], report: CopyReport, log: Log) {
   let made = 0
   for (const spec of specs) {
-    const model = indexModel(spec)
-    if (!model) continue
+    const index = indexSpec(spec)
+    if (!index) continue
     try {
-      await coll.createIndex(model.keys, model.options)
+      await db.command({ createIndexes: name, indexes: [index] })
       made++
     } catch (e) {
       warn(report, log, `${name}: index not created: ${errorMessage(e)}`)
@@ -232,42 +258,13 @@ async function createIndexes(coll: Collection, name: string, specs: Document[], 
   return made
 }
 
-/** Turns a listIndexes entry back into a create request. The _id index exists already. */
-export function indexModel(spec: Document): { keys: IndexSpecification; options: CreateIndexesOptions } | undefined {
-  if (spec.name === '_id_') return undefined
-  const options: CreateIndexesOptions = {}
-  for (const [k, v] of docEntries(spec)) {
-    switch (k) {
-      case 'name':
-        options.name = String(v)
-        break
-      case 'unique':
-        options.unique = v === true
-        break
-      case 'sparse':
-        options.sparse = v === true
-        break
-      case 'expireAfterSeconds':
-        options.expireAfterSeconds = toNumber(v)
-        break
-      case 'partialFilterExpression':
-        options.partialFilterExpression = v as Document
-        break
-      case 'collation':
-        if (isDoc(v)) options.collation = v as CreateIndexesOptions['collation']
-        break
-      case 'weights':
-        options.weights = v as Document
-        break
-      case 'default_language':
-        options.default_language = String(v)
-        break
-      case '2dsphereIndexVersion':
-        options['2dsphereIndexVersion'] = toNumber(v)
-        break
-    }
-  }
-  return { keys: spec.key as IndexSpecification, options }
+/** What listIndexes adds that belongs to the server it came from. */
+const serverOnly = ['v', 'ns', 'background', 'textIndexVersion']
+
+/** Turns a listIndexes entry back into a create request, options as written. The _id index exists already. */
+export function indexSpec(spec: Document): Document | undefined {
+  if (spec.name === '_id_' || spec.clustered) return undefined
+  return Object.fromEntries(docEntries(spec).filter(([k]) => !serverOnly.includes(k)))
 }
 
 // ---------- dump and import ----------
@@ -316,7 +313,7 @@ export async function dumpMongo(
       const rec: Document = { collection: collName }
       let indexes: Document[] = []
       if (opt.mode !== 'data') {
-        indexes = await coll.listIndexes(typedRead).toArray()
+        indexes = await listIndexes(coll)
         if (indexes.length) rec.indexes = indexes
         if (isDoc(spec.options) && docEntries(spec.options).length) rec.options = spec.options
       }
@@ -428,7 +425,7 @@ export async function restoreMongo(
       await current.batch.flush()
       let made = 0
       if (opt.mode !== 'data') {
-        made = await createIndexes(current.batch.coll, current.name, current.indexes, report, log)
+        made = await createIndexes(db, current.name, current.indexes, report, log)
       }
       log(`${current.name}: ${current.batch.count} documents, ${made} indexes`)
     }

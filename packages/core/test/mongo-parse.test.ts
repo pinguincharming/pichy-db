@@ -2,7 +2,7 @@ import { Binary, BSONRegExp, Decimal128, Double, Int32, Long, ObjectId, Timestam
 import { describe, expect, it } from 'vitest'
 import { display, extJSON, extValue } from '../src/drivers/mongo.ts'
 import { parseMongo } from '../src/drivers/mongo-parse.ts'
-import { indexModel } from '../src/transfer/mongo.ts'
+import { indexSpec } from '../src/transfer/mongo.ts'
 
 const one = (q: string) => {
   const stmts = parseMongo(q)
@@ -198,11 +198,11 @@ describe('extended JSON', () => {
   })
 })
 
-describe('indexModel', () => {
-  it('skips the _id index and keeps the known options', () => {
-    expect(indexModel({ v: 2, key: { _id: 1 }, name: '_id_' })).toBeUndefined()
+describe('indexSpec', () => {
+  it('skips the _id index and keeps every other option', () => {
+    expect(indexSpec({ v: 2, key: { _id: 1 }, name: '_id_' })).toBeUndefined()
     expect(
-      indexModel({ v: 2, key: { name: 1 }, name: 'n', unique: true, expireAfterSeconds: new Int32(60), hidden: true }),
-    ).toEqual({ keys: { name: 1 }, options: { name: 'n', unique: true, expireAfterSeconds: 60 } })
+      indexSpec({ v: 2, key: { name: 1 }, name: 'n', unique: true, expireAfterSeconds: new Int32(60), hidden: true }),
+    ).toEqual({ key: { name: 1 }, name: 'n', unique: true, expireAfterSeconds: new Int32(60), hidden: true })
   })
 })

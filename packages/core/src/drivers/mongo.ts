@@ -844,7 +844,7 @@ export function toNumber(v: unknown): number {
  * mongo-parse.ts). The driver cannot see an _id inside a Map, so one is
  * added here, both as the first entry and as a property the driver reads back.
  */
-function withId(doc: unknown): Document {
+export function withId(doc: unknown): Document {
   if (!(doc instanceof Map)) return doc as Document
   let id = doc.get('_id')
   let out = doc

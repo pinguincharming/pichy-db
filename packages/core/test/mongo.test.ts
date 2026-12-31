@@ -395,6 +395,48 @@ describe('mongo transfer', () => {
     }
   })
 
+  it('keeps the order of fields and every index option in a copy and a dump', async () => {
+    const src = client.db('ordersrc')
+    const entry = (...e: [string, unknown][]) => new Map(e)
+    const doc = entry(
+      ['_id', 1],
+      ['b', 1],
+      ['10', entry(['z', [entry(['y', 1], ['3', 2]), 5]], ['1', null])],
+      ['2', { plain: new Date(0) }],
+    )
+    await src.command({ insert: 'items', documents: [doc, entry(['_id', 2], ['a', 'x'])] })
+    const indexes = [
+      { name: 'wild', key: { '$**': 1 }, wildcardProjection: { secret: 0 } },
+      { name: 'hid', key: entry(['b', 1], ['7', -1]), hidden: true, sparse: true },
+      { name: 'text', key: { note: 'text' }, language_override: 'idioma', default_language: 'spanish' },
+      { name: 'flat', key: { spot: '2d' }, bits: 20, min: -10, max: 10 },
+    ]
+    await src.command({ createIndexes: 'items', indexes })
+
+    const dir = await mkdtemp(join(tmpdir(), 'altivola-mongo-'))
+    try {
+      const path = join(dir, 'x.mongo.gz')
+      const out = createWriteStream(path)
+      await dumpMongo(url('ordersrc'), { mode: 'all' }, out, () => {})
+      out.end()
+      await once(out, 'close')
+      expect(await copyMongo(url('ordersrc'), url('ordercopy'), { mode: 'all' }, () => {})).toEqual({ warnings: [] })
+      expect(await restoreMongo(url('orderimport'), { mode: 'all' }, path, () => {})).toEqual({ warnings: [] })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+    const bytes = async (name: string) => {
+      const coll = client.db(name).collection('items')
+      const docs = await coll.find({}, { raw: true }).sort({ _id: 1 }).toArray()
+      const specs = await coll.listIndexes({ raw: true }).toArray()
+      return [...docs, ...specs].map((b) => Buffer.from(b as unknown as Uint8Array).toString('latin1'))
+    }
+    const want = await bytes('ordersrc')
+    expect(want).toHaveLength(7)
+    expect(await bytes('ordercopy')).toEqual(want)
+    expect(await bytes('orderimport')).toEqual(want)
+  })
+
   it('stops a dump when the file cannot be written', async () => {
     await run(m, 'fullsrc', 'db.a.insertOne({ _id: 1 })')
     await run(m, 'fullsrc', 'db.b.insertOne({ _id: 1 })')
