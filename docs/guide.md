@@ -245,7 +245,7 @@ Pick a Postgres or MongoDB connection and click **Dump / Import…**:
 - Postgres goes through `pg_dump | pg_restore` (owners and grants are left out). A missing target database is
   created. Limit the copy to some schemas with the Schemas field.
 - MongoDB collections are copied with their indexes and settings (validator, collation, capped, time series). Views are
-  skipped.
+  skipped. Importing a dump made with **Data only** keeps the indexes and settings of the target, also in the default mode.
 - Statements the target cannot run, such as an extension it does not have, are reported as warnings and the copy goes
   on.
 - A copy between two connections to the same database is refused before anything is written.

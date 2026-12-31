@@ -410,7 +410,16 @@ export async function restoreMongo(
     const name = urlDatabase(url) || headDB
     client = mongoClient(url)
     const db = client.db(name)
-    log(`importing a dump of ${headDB} (${String(header.mode ?? '')}) into ${name}`)
+    const dumped = String(header.mode ?? '')
+    log(`importing a dump of ${headDB} (${dumped}) into ${name}`)
+    if (opt.mode === 'data' && dumped === 'schema') throw new Error('this dump holds no documents, nothing was changed')
+    if (opt.mode === 'schema' && dumped === 'data')
+      throw new Error('this dump holds only documents, nothing was changed')
+    if (opt.mode === 'all' && dumped === 'data') {
+      // Dropping the collections would lose indexes and settings that the dump cannot bring back.
+      log('the dump holds only documents: the indexes and settings of the target stay')
+      opt = { ...opt, mode: 'data' }
+    }
 
     let current: { name: string; batch: Batch; indexes: Document[] } | undefined
     const finish = async () => {

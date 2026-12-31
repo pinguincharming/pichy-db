@@ -358,6 +358,42 @@ describe('mongo transfer', () => {
     }
   })
 
+  it('keeps the indexes and settings of the target when the dump holds only documents', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'altivola-mongo-'))
+    const dumpAs = async (mode: 'data' | 'schema') => {
+      const path = join(dir, `${mode}.mongo.gz`)
+      const out = createWriteStream(path)
+      await dumpMongo(url('datasrc'), { mode }, out, () => {})
+      out.end()
+      await once(out, 'close')
+      return path
+    }
+    try {
+      await run(m, 'datasrc', 'db.users.insertMany([{ _id: 1, name: "ann" }, { _id: 2, name: "bob" }])')
+      const target = client.db('datadst')
+      await target.createCollection('users', { validator: { name: { $exists: true } } })
+      await run(
+        m,
+        'datadst',
+        'db.users.createIndex({ name: 1 }, { unique: true })\ndb.users.insertOne({ _id: 9, name: "old" })',
+      )
+      const [data, schema] = [await dumpAs('data'), await dumpAs('schema')]
+      const state = async () => ({
+        ids: (await target.collection('users').find().sort({ _id: 1 }).toArray()).map((d) => d._id as unknown),
+        indexes: (await target.collection('users').listIndexes().toArray()).map((i) => i.name),
+        options: (await target.listCollections().toArray())[0],
+      })
+      const before = await state()
+      await expect(restoreMongo(url('datadst'), { mode: 'data' }, schema, () => {})).rejects.toThrow('no documents')
+      await expect(restoreMongo(url('datadst'), { mode: 'schema' }, data, () => {})).rejects.toThrow('only documents')
+      expect(await state()).toEqual(before)
+      expect(await restoreMongo(url('datadst'), { mode: 'all' }, data, () => {})).toEqual({ warnings: [] })
+      expect(await state()).toEqual({ ...before, ids: [1, 2] })
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
   it('reads slimdb dumps', async () => {
     const { BSON } = await import('mongodb')
     const { gzipSync } = await import('node:zlib')
