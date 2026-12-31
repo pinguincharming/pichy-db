@@ -298,7 +298,8 @@ export async function dumpMongo(
   const piped = pipeline(gz, out, { end: false })
   piped.catch(() => {}) // checked below; this only stops an unhandled rejection
   const write = async (b: Uint8Array) => {
-    if (!gz.write(b)) await once(gz, 'drain', signal ? { signal } : {})
+    // Once out has failed, for example on a full disk, there is no drain to wait for.
+    if (!gz.write(b)) await Promise.race([once(gz, 'drain', signal ? { signal } : {}), piped])
   }
   try {
     const db = client.db(name)

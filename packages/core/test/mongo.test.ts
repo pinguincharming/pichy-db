@@ -3,6 +3,7 @@ import { createWriteStream } from 'node:fs'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Writable } from 'node:stream'
 import { MongoDBContainer, type StartedMongoDBContainer } from '@testcontainers/mongodb'
 import { Double, Int32, Long, MongoClient } from 'mongodb'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -393,6 +394,15 @@ describe('mongo transfer', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('stops a dump when the file cannot be written', async () => {
+    await run(m, 'fullsrc', 'db.a.insertOne({ _id: 1 })')
+    await run(m, 'fullsrc', 'db.b.insertOne({ _id: 1 })')
+    const out = new Writable({ write: (_chunk, _encoding, done) => done() })
+    // The disk fills up while the dump waits for the database.
+    const log = () => void out.destroy(new Error('no space left on device'))
+    await expect(dumpMongo(url('fullsrc'), { mode: 'all' }, out, log)).rejects.toThrow('no space left')
+  }, 10_000)
 
   it('reads slimdb dumps', async () => {
     const { BSON } = await import('mongodb')
