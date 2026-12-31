@@ -22,7 +22,7 @@ export type JobView = {
   finished?: string
 }
 
-type Job = JobView & { abort: AbortController }
+type Job = JobView & { abort: AbortController; ended?: Promise<void> }
 
 export type Work = (log: Log, signal: AbortSignal) => Promise<CopyReport>
 
@@ -36,7 +36,7 @@ export class Jobs {
    * Runs work in the background. Only one job may write into a target at a
    * time. done runs after the job finishes (or right away when it cannot start).
    */
-  start(source: string, target: Conn, mode: string, work: Work, done?: () => void): JobView {
+  start(source: string, target: Conn, mode: string, work: Work, done?: () => unknown): JobView {
     for (const j of this.jobs.values()) {
       if (j.state === 'running' && j.target === target.name) {
         done?.()
@@ -64,7 +64,7 @@ export class Jobs {
         job.dropped += over
       }
     }
-    work(log, job.abort.signal)
+    job.ended = work(log, job.abort.signal)
       .then((report) => {
         job.warnings = report.warnings
         job.state = 'done'
@@ -76,11 +76,11 @@ export class Jobs {
           job.error = errorMessage(e)
         }
       })
-      .finally(() => {
+      .finally(async () => {
         job.finished = new Date().toISOString()
         // Open drivers may hold schema the job just replaced.
         this.dbs.forget(target.id)
-        done?.()
+        await done?.()
       })
     return this.view(job)
   }
@@ -96,8 +96,14 @@ export class Jobs {
     return !!j
   }
 
+  /** Cancels every job and waits until each has stopped its tools and removed its files. */
+  async stop() {
+    for (const j of this.jobs.values()) j.abort.abort()
+    await Promise.all([...this.jobs.values()].map((j) => j.ended))
+  }
+
   private view(j: Job): JobView {
-    const { abort: _, ...rest } = j
+    const { abort: _, ended: __, ...rest } = j
     return { ...rest, warnings: [...j.warnings], log: [...j.log] }
   }
 }

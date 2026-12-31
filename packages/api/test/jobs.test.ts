@@ -62,6 +62,29 @@ describe('jobs', () => {
     expect(jobs.cancel('nope')).toBe(false)
   })
 
+  it('stops every job and waits for its cleanup', async () => {
+    const jobs = new Jobs(new Manager())
+    await jobs.stop()
+    const cleaned: string[] = []
+    const ids = ['one', 'two'].map(
+      (name) =>
+        jobs.start(
+          'a',
+          { ...target, id: name, name },
+          'all',
+          (_log, signal) =>
+            new Promise((_, reject) =>
+              signal.addEventListener('abort', () => setTimeout(() => reject(new Error('killed')), 50)),
+            ),
+          () => cleaned.push(name),
+        ).id,
+    )
+    await jobs.stop()
+    expect(cleaned).toEqual(['one', 'two'])
+    expect(ids.map((id) => jobs.get(id)?.state)).toEqual(['cancelled', 'cancelled'])
+    expect(jobs.get(ids[0] ?? '')).not.toHaveProperty('ended')
+  })
+
   it('reports a failure', async () => {
     const jobs = new Jobs(new Manager())
     const job = jobs.start('a', target, 'all', async () => {

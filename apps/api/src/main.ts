@@ -267,7 +267,8 @@ async function serveCmd(args: string[]) {
   const dbs = new Manager()
   const token = process.env.PICHY_DB_TOKEN || process.env.ALTIVOLA_DB_TOKEN || randomBytes(16).toString('hex')
   const signIn = new Codes()
-  const app = createApp({ store, dbs, jobs: new Jobs(dbs), token, signIn, webDir: webDir() })
+  const jobs = new Jobs(dbs)
+  const app = createApp({ store, dbs, jobs, token, signIn, webDir: webDir() })
 
   const listen = (p: number) =>
     new Promise<ReturnType<typeof serve>>((resolve, reject) => {
@@ -300,6 +301,7 @@ async function serveCmd(args: string[]) {
   const stop = async () => {
     setTimeout(() => process.exit(0), 3_000) // a query that is still running must not hold it up
     server.close()
+    await jobs.stop() // psql and pg_restore would go on without us
     await dbs.closeAll()
     process.exit(0)
   }

@@ -221,12 +221,12 @@ export function createApp(deps: Deps) {
     const file = basename(c.req.query('file') ?? 'upload')
     const dir = await mkdtemp(join(tmpdir(), 'pichy-db-import-'))
     const path = join(dir, 'upload')
-    const cleanup = () => void rm(dir, { recursive: true, force: true })
+    const cleanup = () => rm(dir, { recursive: true, force: true })
     try {
       if (!c.req.raw.body) throw new Error('empty upload')
       await pipeline(Readable.fromWeb(c.req.raw.body as never), createWriteStream(path, { mode: 0o600 }))
     } catch (e) {
-      cleanup()
+      await cleanup()
       return c.json({ error: `upload: ${(e as Error).message}` }, 400)
     }
     try {
