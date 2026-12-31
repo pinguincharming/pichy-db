@@ -41,6 +41,8 @@ describe('mysqlConfig', () => {
     expect(options.ssl).toEqual({ rejectUnauthorized: false })
     expect(options.connectTimeout).toBe(90_000)
     expect(options.charset).toBe('utf8mb4')
+    expect(options.allowPublicKeyRetrieval).toBe(true)
+    expect(mysqlConfig('mysql://u@h/db?allowPublicKeyRetrieval=false').options.allowPublicKeyRetrieval).toBe(false)
     expect(vars).toEqual([['sql_mode', "'ANSI'"]])
     expect(mysqlConfig('mysql://u@h/db?tls=true').options.ssl).toEqual({ rejectUnauthorized: true })
     expect(mysqlConfig('mysql://u@h/db?ssl-mode=REQUIRED').options.ssl).toEqual({ rejectUnauthorized: false })
@@ -542,6 +544,20 @@ describe('mysql only', () => {
     expect((await must('select length(data) from bin'))[0]?.rows).toEqual([['4']])
     await expect(save({ data: 'hello' })).rejects.toThrow('as hex')
     expect((await read())?.rows[0]?.[1]).toBe('0xDEADBEEE')
+  })
+
+  it('saves text as typed on a server without backslash escapes', async () => {
+    await must('create table paths (id varchar(50) primary key, p text); insert into paths values (1, null)')
+    const plain = await openMySQL(`${url}?sql_mode='NO_BACKSLASH_ESCAPES'`, false)
+    try {
+      for (const [i, p] of ['C:\\temp', "it's \\' fine", "x' where 1 = 1 -- "].entries()) {
+        const op = { op: 'update' as const, key: { id: '1' }, values: { p } }
+        await plain.apply?.('', { object: 'paths', ops: [op] })
+        expect((await must('select p from paths', plain))[0]?.rows, `value ${i}`).toEqual([[p]])
+      }
+    } finally {
+      await plain.close()
+    }
   })
 
   it('undoes a transaction left open and starts every run with a fresh session', async () => {

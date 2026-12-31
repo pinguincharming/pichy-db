@@ -110,6 +110,10 @@ export function mysqlConfig(raw: string): MySQLConfig {
     // An UPDATE that sets the value a row already has must count as a hit,
     // or the grid's one-row check would fail.
     flags: ['FOUND_ROWS'],
+    // MySQL 8 sends a key for the password when there is no TLS. mysql2 refuses that by default, which would lock
+    // people out of servers they could always reach. Use tls, or allowPublicKeyRetrieval=false, on a network you do
+    // not trust.
+    allowPublicKeyRetrieval: true,
     rowsAsArray: true,
     typeCast: (field, _next) => field.buffer(),
   }
@@ -122,6 +126,8 @@ export function mysqlConfig(raw: string): MySQLConfig {
       else delete options.ssl
     } else if (k === 'charset' || k === 'collation') {
       options.charset = value.split(',')[0]
+    } else if (k === 'allowpublickeyretrieval') {
+      options.allowPublicKeyRetrieval = value.toLowerCase() !== 'false'
     } else if (k === 'timeout') {
       options.connectTimeout = goDuration(value)
     } else if (!ignoredParams.has(k)) {
