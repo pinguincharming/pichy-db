@@ -215,10 +215,24 @@ describe('postgres', () => {
         'with x as (delete from t.users returning id) select * from x',
         'select * into t.copy from t.users',
         "do $$ begin perform set_config('default_transaction_read_only', 'off', false); delete from t.users; end $$",
+        'commit and chain; set transaction read write; delete from t.users; commit',
+        'rollback and chain; set transaction read write; delete from t.users; commit',
+        'begin; end and chain; set transaction read write; delete from t.users; commit',
+        'select 1; abort and chain; begin read write; delete from t.users; commit',
+        'savepoint a; set transaction read write; delete from t.users; commit',
+        "set standard_conforming_strings = off; select '\\''; commit; begin read write; delete from t.users; commit; --'",
+        "set standard_conforming_strings = off; values ('\\''); commit; begin read write; delete from t.users; commit; --'",
+        "set standard_conforming_strings = off; set application_name = '\\''; commit; begin read write; delete from t.users; commit; --'",
+        'prepare d as delete from t.users; execute d',
+        'explain analyze delete from t.users',
+        'set session characteristics as transaction read write; commit; delete from t.users',
         'delete from t.users',
       ]) {
         for (const db of [ro, withOptions]) {
-          expect((await db.query('', q, 10)).at(-1)?.error, q).toMatch(/read-only|read-write mode must be set/)
+          expect((await db.query('', q, 10)).at(-1)?.error, q).toMatch(
+            /read-only|read-write mode must be set|multiple commands/,
+          )
+          expect((await must('select count(*) > 0 from t.users'))[0]?.rows[0]?.[0], q).toBe('t')
         }
       }
       expect((await must('select count(*) from t.users'))[0]?.rows[0]?.[0]).not.toBe('0')

@@ -118,7 +118,10 @@ class Postgres implements Driver {
   /** Runs one statement and reads every row as text. */
   private async read(client: pg.PoolClient | pg.Pool, text: string, args?: unknown[]): Promise<Rows> {
     const names = await this.types()
-    const out = await client.query({ text, values: args, rowMode: 'array', types: asText })
+    // The extended protocol takes one statement at a time. Text the splitter reads differently than the server, such as
+    // strings after standard_conforming_strings = off, cannot carry a COMMIT past the read-only transaction that way.
+    const mode = this.readOnly ? { queryMode: 'extended' } : {}
+    const out = await client.query({ text, values: args, rowMode: 'array', types: asText, ...mode })
     // A simple-protocol query that held several statements returns one result each.
     const res = (Array.isArray(out) ? out[out.length - 1] : out) as pg.QueryArrayResult
     const fields = res.fields ?? []
@@ -247,7 +250,11 @@ class Postgres implements Driver {
   private async runReadOnly(client: Tracked, stmt: string, limit: number): Promise<Result> {
     if (!['begin', 'start'].includes(firstKeyword(stmt))) {
       if (client.txStatus === 'I') await this.beginReadOnly(client)
-      return this.run(client, stmt, limit)
+      const r = await this.run(client, stmt, limit)
+      // COMMIT AND CHAIN starts the next transaction by itself, without a snapshot.
+      if (!r.error && client.txStatus === 'T' && /^(?:COMMIT|ROLLBACK)/.test(client.lastTag ?? ''))
+        await client.query('select 1')
+      return r
     }
     // The script's own BEGIN may choose an isolation level, which only the start of a transaction can do.
     if (client.txStatus === 'T') await client.query('commit')
@@ -340,7 +347,7 @@ class Postgres implements Driver {
     if (!inTx) await client.query('begin')
     else if (this.readOnly) await client.query('savepoint pichy_read')
     try {
-      await client.query(`declare ${cursorName} no scroll cursor for ${stmt}`)
+      await this.read(client, `declare ${cursorName} no scroll cursor for ${stmt}`)
     } catch (e) {
       if (inTx && !this.readOnly) throw e
       await client.query(inTx ? 'rollback to savepoint pichy_read' : 'rollback')
