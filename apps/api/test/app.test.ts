@@ -1,9 +1,11 @@
+import { once } from 'node:events'
 import { linkSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Jobs } from '@app/api'
-import { Manager, Store } from '@app/core'
+import { Manager, type Result, Store } from '@app/core'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
 import { describe, expect, it } from 'vitest'
@@ -260,6 +262,87 @@ describe('mcp', () => {
     } finally {
       await client.close()
       await dbs.closeAll()
+    }
+  })
+
+  it('cancels a query when the client does, or when the process ends', async () => {
+    const { store } = setup()
+    store.save({ name: 'slow', url: 'redis://localhost:1' })
+    // Answers only when it is cancelled, like BLPOP q 0.
+    let started = () => {}
+    const run = (signal?: AbortSignal) =>
+      new Promise<Result[]>((resolve) => {
+        const end = () => resolve([{ columns: [], rows: [], affected: 0, truncated: false, ms: 1, error: 'canceled' }])
+        signal?.addEventListener('abort', end)
+        started()
+      })
+    const driver = {
+      query: (_d: string, q: string, _l: number, signal?: AbortSignal) =>
+        q === 'quick' ? new Promise<Result[]>((r) => setTimeout(() => r([]), 200)) : run(signal),
+      explain: (_d: string, _q: string, _a: boolean, signal?: AbortSignal) => run(signal),
+    }
+    const server = createMcpServer(store, { get: async () => driver } as unknown as Manager, 'test')
+    const client = new Client({ name: 'test', version: '1' })
+    const [a, b] = InMemoryTransport.createLinkedPair()
+    await server.connect(a)
+    await client.connect(b)
+    const begin = (name: string, query: string, signal?: AbortSignal) => {
+      const running = new Promise<void>((resolve) => {
+        started = resolve
+      })
+      const call = client.callTool({ name, arguments: { connection: 'slow', query } }, undefined, { signal })
+      return { running, call }
+    }
+    try {
+      for (const name of ['query', 'explain']) {
+        const ctrl = new AbortController()
+        const { running, call } = begin(name, 'BLPOP q 0', ctrl.signal)
+        await running
+        ctrl.abort()
+        await expect(call).rejects.toThrow()
+      }
+      await expect.poll(() => store.history('', 10)[0]?.error).toBe('canceled')
+
+      // A quick query gets the time to answer, one that hangs does not hold up the end.
+      const quick = begin('query', 'quick').call
+      await new Promise((r) => setTimeout(r, 50))
+      await server.finish(5_000)
+      expect((await quick).content).toEqual([{ type: 'text', text: 'nothing ran' }])
+    } finally {
+      await client.close()
+    }
+  })
+
+  it('ends a query that hangs when the process ends', async () => {
+    // A Redis that takes every command and never answers BLPOP.
+    const redis = createServer((socket) => {
+      socket.on('error', () => {})
+      socket.on('data', (d) => {
+        for (const [, name] of String(d).matchAll(/\*\d+\r\n\$\d+\r\n(\w+)/g)) {
+          if (name?.toUpperCase() !== 'BLPOP') socket.write('+OK\r\n')
+        }
+      })
+    }).listen(0, '127.0.0.1')
+    await once(redis, 'listening')
+    const { store, dbs } = setup()
+    store.save({ name: 'r', url: `redis://127.0.0.1:${(redis.address() as { port: number }).port}` })
+    const server = createMcpServer(store, dbs, 'test')
+    const client = new Client({ name: 'test', version: '1' })
+    const [a, b] = InMemoryTransport.createLinkedPair()
+    await server.connect(a)
+    await client.connect(b)
+    try {
+      const call = client.callTool({ name: 'query', arguments: { connection: 'r', query: 'BLPOP q 0' } })
+      await new Promise((r) => setTimeout(r, 300))
+      const start = Date.now()
+      await server.finish(200)
+      expect(Date.now() - start).toBeLessThan(1_500)
+      const res = await call
+      expect(res.isError).toBe(true)
+      expect(JSON.stringify(res.content)).toContain('canceled')
+    } finally {
+      await client.close()
+      redis.close()
     }
   })
 

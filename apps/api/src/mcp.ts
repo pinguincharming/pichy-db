@@ -72,11 +72,21 @@ export function createMcpServer(store: Store, dbs: Manager, version: string) {
   let running = 0
   let waiters: (() => void)[] = []
   const idle = () => (running ? new Promise<void>((resolve) => waiters.push(resolve)) : Promise.resolve())
+  const stopping = new AbortController()
+  /** Waits for the calls that still run, then cancels them: BLPOP, for one, may never end by itself. */
+  const finish = async (patience: number) => {
+    const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms).unref())
+    await Promise.race([idle(), wait(patience)])
+    stopping.abort()
+    await Promise.race([idle(), wait(2_000)])
+  }
   const register = ((name: string, config: object, cb: (...args: unknown[]) => Promise<CallToolResult>) =>
     server.registerTool(name, config, (async (...args: unknown[]) => {
       running++
       try {
-        return await cb(...args)
+        // The client can cancel a call, and so can the end of the process.
+        const extra = args.pop() as { signal: AbortSignal }
+        return await cb(...args, { ...extra, signal: AbortSignal.any([extra.signal, stopping.signal]) })
       } finally {
         if (--running === 0) {
           for (const w of waiters) w()
@@ -223,7 +233,7 @@ export function createMcpServer(store: Store, dbs: Manager, version: string) {
         limit: z.number().int().optional().describe('maximum rows per statement, default 100, max 1000'),
       },
     },
-    async ({ connection, query, database, limit, title }) => {
+    async ({ connection, query, database, limit, title }, { signal }) => {
       let conn: Conn
       let driver: Driver
       try {
@@ -239,6 +249,7 @@ export function createMcpServer(store: Store, dbs: Manager, version: string) {
           database ?? '',
           query,
           Math.min(limit && limit > 0 ? limit : defaultLimit, maxLimit),
+          signal,
         )
         error = results[results.length - 1]?.error
       } catch (e) {
@@ -274,17 +285,17 @@ export function createMcpServer(store: Store, dbs: Manager, version: string) {
         analyze: z.boolean().optional().describe('run the statement to get real timings'),
       },
     },
-    async ({ connection, query, database, analyze }) => {
+    async ({ connection, query, database, analyze }, { signal }) => {
       try {
         const { driver } = await open(connection)
-        return json(compact(await driver.explain(database ?? '', query, !!analyze)))
+        return json(compact(await driver.explain(database ?? '', query, !!analyze, signal)))
       } catch (e) {
         return fail(e)
       }
     },
   )
 
-  return Object.assign(server, { idle })
+  return Object.assign(server, { finish })
 }
 
 export async function runMcp(store: Store, dbs: Manager, version: string) {
@@ -294,5 +305,5 @@ export async function runMcp(store: Store, dbs: Manager, version: string) {
     server.server.onclose = () => resolve()
     process.stdin.on('end', () => resolve())
   })
-  await server.idle()
+  await server.finish(10_000)
 }

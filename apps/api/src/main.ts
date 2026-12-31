@@ -90,6 +90,7 @@ async function main() {
     case 'mcp': {
       const dbs = new Manager()
       await runMcp(store, dbs, version)
+      setTimeout(() => process.exit(0), 3_000).unref() // a query that does not stop must not hold it up
       await dbs.closeAll()
       return
     }
