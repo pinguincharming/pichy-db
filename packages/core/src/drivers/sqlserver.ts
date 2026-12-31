@@ -123,13 +123,18 @@ const typeName = (c: ColumnMeta) => {
 
 /**
  * The driver gives decimals as JavaScript numbers, which are exact to 15 digits. A longer one comes out rounded, and
- * toFixed would fill it up with digits that are not in the database.
+ * toFixed would fill it up with digits that are not in the database: 0.1 with 18 decimals is 0.100000000000000006.
  */
 function decimalText(v: number, scale: number): string {
   const text = String(v)
   if (Math.abs(v) >= 1e21) return `≈${v.toPrecision(15)}`
-  const digits = /e/.test(text) ? 0 : text.replace(/\D/g, '').replace(/^0+/, '').length
-  return digits > 15 || Math.abs(v) > Number.MAX_SAFE_INTEGER ? `≈${text}` : v.toFixed(scale)
+  const [mantissa = '', exponent] = text.split('e-')
+  const digits = mantissa.replace(/\D/g, '').replace(/^0+/, '')
+  if (digits.length > 15 || Math.abs(v) > Number.MAX_SAFE_INTEGER) return `≈${text}`
+  // Below 0.000001 the text has an exponent.
+  const plain = exponent ? `${v < 0 ? '-' : ''}0.${'0'.repeat(Number(exponent) - 1)}${digits}` : text
+  const [whole, fraction = ''] = plain.split('.')
+  return scale ? `${whole}.${fraction.padEnd(scale, '0')}` : `${whole}`
 }
 const decimals = ['decimal', 'numeric', 'money', 'smallmoney']
 

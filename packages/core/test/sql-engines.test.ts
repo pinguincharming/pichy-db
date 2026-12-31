@@ -668,6 +668,19 @@ describe.skipIf(process.env.SKIP_SQLSERVER === '1')('sqlserver only', () => {
     ])
   })
 
+  it('shows a decimal with the digits it has', async () => {
+    const values = ['0.1', '123456.78', '-0.3', '0.000000000000000001', '-0.0000012', '7', '0', '99999.99999']
+    const casts = [18, 22].flatMap((scale) => values.map((v) => `cast(${v} as decimal(38, ${scale}))`))
+    await must(`create table exact (id decimal(38,18) primary key, v int); insert into exact values (0.1, 1)`)
+    const text = casts.map((c, i) => `${c} c${i}, cast(${c} as varchar(60)) t${i}`)
+    const row = (await must(`select ${text.join(', ')}`))[0]?.rows[0] ?? []
+    for (let i = 0; i < row.length; i += 2) expect(row[i], casts[i / 2]).toBe(row[i + 1])
+    // The key finds its row again.
+    const key = (await must('select * from exact'))[0]?.rows[0]?.[0] ?? null
+    await d.apply?.('', { object: 'exact', ops: [{ op: 'update', key: { id: key }, values: { v: '2' } }] })
+    expect((await must('select v from exact'))[0]?.rows).toEqual([['2']])
+  })
+
   it('finishes a procedure or script that returns more rows than the limit', async () => {
     await must('create table closed (x int)')
     await must(`create procedure close_month as
