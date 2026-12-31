@@ -30,8 +30,13 @@ export function needTool(name: string) {
  */
 export function libpqTarget(raw: string): { uri: string; password: string } {
   const u = new URL(raw)
-  const password = decodeURIComponent(u.password)
+  // A password in the parameters wins, as in pg. The others stay as they are written: libpq reads no + as a space.
+  const password = u.searchParams.getAll('password').at(-1) || decodeURIComponent(u.password)
   u.password = ''
+  if (u.searchParams.has('password')) {
+    const parts = u.search.slice(1).split('&')
+    u.search = parts.filter((p) => !new URLSearchParams(p).has('password')).join('&')
+  }
   return { uri: u.toString(), password }
 }
 

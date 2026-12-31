@@ -11,6 +11,7 @@ import {
   sqlTokens,
   startsWithHiddenCode,
 } from '../src/sqlsplit.ts'
+import { libpqTarget } from '../src/transfer/postgres.ts'
 import type { Kind } from '../src/types.ts'
 
 describe('splitSQL', () => {
@@ -241,4 +242,19 @@ it('editInfoFor', () => {
   expect(info?.columns).toEqual(['id', 'name', ''])
   expect(info?.key).toEqual(['id'])
   expect(editInfoFor('t', '', cols.slice(1), ['id', 'name'], ['id'])).toBeUndefined()
+})
+
+it('libpqTarget', () => {
+  expect(libpqTarget('postgres://me:p%40ss@host/app?sslmode=require')).toEqual({
+    uri: 'postgres://me@host/app?sslmode=require',
+    password: 'p@ss',
+  })
+  expect(libpqTarget('postgres://host/app?user=me&password=p%40ss&options=-c%20a%3Db')).toEqual({
+    uri: 'postgres://host/app?user=me&options=-c%20a%3Db',
+    password: 'p@ss',
+  })
+  expect(libpqTarget('postgres://me:old@host/app?p%61ssword=new')).toEqual({
+    uri: 'postgres://me@host/app',
+    password: 'new',
+  })
 })
