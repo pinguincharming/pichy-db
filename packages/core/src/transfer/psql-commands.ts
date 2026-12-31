@@ -3,6 +3,7 @@
 // way psql finds them: a backslash outside of strings, quoted names, comments
 // and COPY data.
 
+import { randomBytes } from 'node:crypto'
 import { createReadStream } from 'node:fs'
 
 /** Commands that only change a setting or print text, with what may follow them. */
@@ -21,10 +22,13 @@ const harmless: Record<string, RegExp> = {
 harmless.connect = /^\s+(?:-reuse-previous=on\s+"dbname='[^'"`\\]*'"|"[^"`\\=:]*"|[\w.$-]+)\s*$/
 harmless.c = harmless.connect
 
-/** Lines end at \n only, as for psql. Node's readline also cuts at other characters. */
+/**
+ * Lines end at \n only, as for psql. Node's readline also cuts at other characters. Every byte is one character, so
+ * a line can be written back as it was in any encoding.
+ */
 async function* linesOf(path: string): AsyncGenerator<string> {
   let rest = ''
-  for await (const chunk of createReadStream(path, { encoding: 'utf8' })) {
+  for await (const chunk of createReadStream(path, { encoding: 'latin1' })) {
     const lines = (rest + chunk).split('\n')
     rest = lines.pop() ?? ''
     yield* lines
@@ -34,17 +38,23 @@ async function* linesOf(path: string): AsyncGenerator<string> {
 
 const copyIn = /^\s*copy\b[\s\S]*\bfrom\s+stdin\b/i
 
+/** A line of the file, with the harmless psql command that ends it, if any. */
+type Line = { line: string; command?: { name: string; at: number }; unsure: boolean }
+
+const setting = /^\s*set\s+standard_conforming_strings\s*(?:=|to)\s*(on|off)\s*;\s*$/i
+
 /**
- * Throws for a file with a psql command that could run programs or read other files, and names its line.
- * Returns the names of the harmless commands it found.
+ * Reads a file the way psql does and throws at a command that could run programs or read other files. The server may
+ * change how strings are read in ways this cannot follow. From there on guess says whether every string has backslash
+ * escapes, and unsure is true.
  */
-export async function checkPsqlCommands(path: string): Promise<Set<string>> {
-  const found = new Set<string>()
+async function* scan(path: string, guess: boolean): AsyncGenerator<Line> {
   let lineNumber = 0
   /** The quote we are in: ' " or a $tag$. */
   let quote = ''
   let escapes = false
   let alwaysEscapes = false
+  let unsure = false
   /** The last string had backslash escapes: a string that continues it has them too. */
   let continues = false
   let comment = 0
@@ -66,15 +76,17 @@ export async function checkPsqlCommands(path: string): Promise<Set<string>> {
       // When COPY fails, psql reads the data as SQL. pg_dump writes only the escapes below.
       const odd = /\\\S*/.exec(line.includes('\\') ? line.replace(/\\[bfnrtvN\\.0-7x]/g, '') : '')
       if (odd) refuse(odd[0])
+      yield { line, unsure }
       continue
     }
-    // Old dumps turn this off, and then every string has backslash escapes.
-    if (
-      /standard_conforming_strings/i.test(line) &&
-      !/^\s*set\s+standard_conforming_strings\s*(?:=|to)\s*on\s*;\s*$/i.test(line)
-    ) {
-      alwaysEscapes = true
+    // Old dumps turn this off, and then every string has backslash escapes. Named in any other way,
+    // even in a comment, it may or may not have changed.
+    if (/standard_conforming_strings/i.test(line)) {
+      const value = !quote && !comment && !code.trim() ? setting.exec(line)?.[1]?.toLowerCase() : undefined
+      alwaysEscapes = value ? value === 'off' : guess
+      unsure ||= !value
     }
+    let command: Line['command']
     for (let i = 0; i < line.length; i++) {
       const c = line[i] as string
       if (comment) {
@@ -104,7 +116,7 @@ export async function checkPsqlCommands(path: string): Promise<Set<string>> {
         quote = c
         escapes = false
       } else if (c === '$' && !/[\w$\u0080-\uffff]/.test(line[i - 1] ?? '')) {
-        const tag = /^\$(?:[a-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/i.exec(line.slice(i, i + 200))?.[0]
+        const tag = /^\$(?:[a-z_\u0080-\uffff][\w\u0080-\uffff]*)?\$/i.exec(line.slice(i))?.[0]
         if (tag) {
           quote = tag
           escapes = false
@@ -113,7 +125,7 @@ export async function checkPsqlCommands(path: string): Promise<Set<string>> {
       } else if (c === '\\') {
         const [, name = '', rest = ''] = /^\\([^\s\\]*)([\s\S]*)$/.exec(line.slice(i)) ?? []
         if (!harmless[name]?.test(rest)) refuse(`\\${name}`)
-        found.add(name)
+        command = { name, at: i }
         break
       } else {
         if (c === ';') {
@@ -128,8 +140,46 @@ export async function checkPsqlCommands(path: string): Promise<Set<string>> {
     code += '\n'
     if (startCopy) copying = true
     startCopy = false
+    yield { line, unsure, ...(command ? { command } : {}) }
   }
+}
+
+/**
+ * Throws for a file with a psql command that could run programs or read other files, and names its line.
+ * Returns the names of the harmless commands it found.
+ */
+export async function checkPsqlCommands(path: string): Promise<Set<string>> {
+  const found = new Set<string>()
+  let unsure = false
+  for await (const l of scan(path, true)) {
+    if (l.command) found.add(l.command.name)
+    unsure = l.unsure
+  }
+  // Both ways to read the strings have to be free of commands.
+  if (unsure) for await (const l of scan(path, false)) if (l.command) found.add(l.command.name)
   return found
+}
+
+/**
+ * The file for a psql that knows \restrict, with that switched off only around the harmless commands. Whatever the
+ * check above does not see is then refused by psql itself. The keys are random, so the file cannot switch it off.
+ */
+export async function* restrictCommands(path: string): AsyncGenerator<Buffer> {
+  let key = randomBytes(16).toString('hex')
+  yield Buffer.from(`\\restrict ${key}\n`)
+  for await (const { line, command } of scan(path, true)) {
+    let text = line
+    if (command) {
+      text = line.slice(0, command.at)
+      // The file's own \restrict would only take the place of this one.
+      if (!['restrict', 'unrestrict'].includes(command.name)) {
+        const next = randomBytes(16).toString('hex')
+        text += `\\unrestrict ${key}\n${line.slice(command.at)}\n\\restrict ${next}`
+        key = next
+      }
+    }
+    yield Buffer.from(`${text}\n`, 'latin1')
+  }
 }
 
 /**

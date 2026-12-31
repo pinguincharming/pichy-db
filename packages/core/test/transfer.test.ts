@@ -179,6 +179,41 @@ copy plain from stdin;
     )
     await restoreDatabase(conn('dst'), { mode: 'all' }, path, log).catch(() => {})
     expect(existsSync(pwned)).toBe(false)
+
+    // A harmless command in the file must not switch that off.
+    const run = `\\! touch ${pwned}`
+    for (const trick of [
+      `-- standard_conforming_strings\n\\echo hi\nselect '\\'; ${run}\n--'`,
+      `\\echo hi\nselect set_config('standard_conforming' || '_strings', 'off', false);\nselect '\\'' ${run}\n -- '`,
+      `\\echo hi\ncopy nope from stdin;\n'\n\\.\nselect ' ${run}\n';`,
+      `\\set x 1\nselect 1$a$ ' $a$ ${run}\n -- '`,
+    ]) {
+      writeFileSync(path, trick)
+      await restoreDatabase(conn('dst'), { mode: 'all' }, path, log).catch(() => {})
+      expect(existsSync(pwned), trick).toBe(false)
+    }
+  }, 60_000)
+
+  it('runs the harmless psql commands of a SQL file', async () => {
+    const path = join(dir, 'commands.sql')
+    const text = String.raw`\restrict abc
+\unrestrict abc
+\connect src
+\restrict abc
+set client_encoding = latin1;
+create table moved (id int, t text);
+copy moved from stdin;
+1|café \\ it's
+\.
+\unrestrict abc
+\connect -reuse-previous=on "dbname='dst'"
+create table back (id int); \echo done
+insert into back values (1);`
+    writeFileSync(path, Buffer.from(text.replace('|', '\t'), 'latin1'))
+    expect(await restoreDatabase(conn('dst'), { mode: 'all' }, path, log)).toEqual({ warnings: [] })
+    expect(await sql('src', 'select id, t from moved')).toEqual([['1', "café \\ it's"]])
+    expect(await count('dst', 'back')).toBe(1)
+    expect(lines.filter((l) => l.includes('error'))).toEqual([])
   }, 30_000)
 
   it('stops when pg_restore gives up early', async () => {

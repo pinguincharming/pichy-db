@@ -229,6 +229,7 @@ Pick a Postgres or MongoDB connection and click **Dump / Import…**:
   Postgres (`pg_restore` reads it too), a `.mongo.gz` for MongoDB.
 - **Import file** loads such a file into the selected connection. For Postgres a plain `.sql` file works too; it runs
   as it is. A file with `psql` commands that can run programs or read other files, such as `\!` or `\i`, is refused.
+  Use the client tools from August 2025 or later: with those `psql` itself refuses such commands too.
 - **Copy to connection** copies straight into another connection of the same kind, for example from the shared dev
   database into the one on your machine.
 

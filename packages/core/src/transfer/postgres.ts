@@ -5,11 +5,11 @@ import { spawn, spawnSync } from 'node:child_process'
 import { randomBytes, randomInt } from 'node:crypto'
 import { once } from 'node:events'
 import { createInterface } from 'node:readline'
-import { PassThrough, type Readable, type Writable } from 'node:stream'
+import { PassThrough, Readable, type Writable } from 'node:stream'
 import pg from 'pg'
 import { pgConfig, pgError } from '../drivers/postgres.ts'
 import { sameServer } from '../localtarget.ts'
-import { checkPsqlCommands, knowsRestrict } from './psql-commands.ts'
+import { checkPsqlCommands, knowsRestrict, restrictCommands } from './psql-commands.ts'
 import type { CopyOptions, CopyReport, Log } from './types.ts'
 
 const quoteIdent = (s: string) => `"${s.replaceAll('"', '""')}"`
@@ -378,20 +378,18 @@ export async function restorePostgres(
     commands.delete('restrict')
     commands.delete('unrestrict')
     // Newer versions of psql can refuse the commands themselves, which holds whatever the file tries.
-    const version = spawnSync('psql', ['--version'], { encoding: 'utf8' }).stdout ?? ''
-    const restrict =
-      !commands.size && knowsRestrict(version) ? ['-c', `\\restrict ${randomBytes(16).toString('hex')}`] : []
+    const restrict = knowsRestrict(spawnSync('psql', ['--version'], { encoding: 'utf8' }).stdout ?? '')
+    if (!restrict)
+      log('this psql is older than August 2025 and cannot refuse commands itself: only import files you trust')
+    const args = ['-X', '-q', '-v', 'ON_ERROR_STOP=0', `--dbname=${dst.uri}`]
+    const psql: Tool = { name: 'psql', password: dst.password, args }
+    if (restrict && commands.size) psql.stdin = Readable.from(restrictCommands(path))
+    else {
+      if (restrict) args.push('-c', `\\restrict ${randomBytes(16).toString('hex')}`)
+      args.push('-f', path)
+    }
     log('running the SQL file with psql')
-    const t = runTool(
-      {
-        name: 'psql',
-        password: dst.password,
-        args: ['-X', '-q', '-v', 'ON_ERROR_STOP=0', `--dbname=${dst.uri}`, ...restrict, '-f', path],
-      },
-      log,
-      warnings,
-      signal,
-    )
+    const t = runTool(psql, log, warnings, signal)
     checkExit('psql', await t.exit, warnings)
     return { warnings }
   }

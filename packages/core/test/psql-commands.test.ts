@@ -34,6 +34,16 @@ select "a\\b" from t where x = $1;
     expect([...(await check('\\set ON_ERROR_STOP on\n\\echo loading\n\\encoding UTF8\nselect 1;'))]).toHaveLength(3)
   })
 
+  it('takes an old dump whose strings have backslash escapes', async () => {
+    const found = await check(
+      "SET standard_conforming_strings = off;\nINSERT INTO t VALUES ('it\\'s \\\\ fine');\n\\connect app\n",
+    )
+    expect([...found]).toEqual(['connect'])
+  })
+
+  // With backslash escapes this is one open string. Without them the string ends before the command.
+  const hidden = "select '\\'; \\! id\n--'"
+
   it.each([
     ['a shell command', 'create table x(i int);\n\\! id > pwned.txt\n', 'line 2'],
     ['a command after SQL on the same line', 'select 1 \\! id', 'line 1'],
@@ -52,6 +62,15 @@ select "a\\b" from t where x = $1;
     ['data of a COPY that may fail', 'copy nope from stdin;\n\\! id\n\\.\n', 'line 2'],
     ['a comment with a line separator', "-- \u2028'\n\\! id\n'", 'line 2'],
     ['a comment that ends at a return', '-- x\r\\! id', 'line 1'],
+    ['a comment that names the setting', `-- standard_conforming_strings\n\\echo hi\n${hidden}`, 'line 3'],
+    ['the setting in a comment', `/*\nset standard_conforming_strings = off;\n*/\n${hidden}`, 'line 4'],
+    ['the setting in a string', `select '\nset standard_conforming_strings = off;\n';\n${hidden}`, 'line 4'],
+    [
+      'escapes switched off again',
+      `set standard_conforming_strings = off;\nset standard_conforming_strings = on;\n${hidden}`,
+      'line 3',
+    ],
+    ['a long dollar quote', `select $${'a'.repeat(300)}$ ' $${'a'.repeat(300)}$ \\! id '`, 'line 1'],
     ['a string that names COPY', "select 'x';select ' copy t from stdin';\n\\! id", 'line 2'],
   ])('refuses %s', async (_name, text, line) => {
     await expect(check(text)).rejects.toThrow(line)
