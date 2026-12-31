@@ -6,8 +6,10 @@ import { mainVerb, splitQualified, splitSQL } from '../sqlsplit.ts'
 import type { Cell, Driver, Result, TreeNode } from '../types.ts'
 import { emptyResult, errorMessage } from '../types.ts'
 import {
+  binaryArg,
   bytesText,
   column,
+  columnTypes,
   goFloat,
   groupTree,
   type Queryer,
@@ -42,7 +44,7 @@ type ApiReply = { success?: boolean; result?: RawResult[] | null; errors?: { cod
 function param(v: SqlArg): string | number | null {
   if (typeof v === 'boolean') return v ? 1 : 0
   if (typeof v === 'bigint') return String(v)
-  if (v instanceof Uint8Array) throw new Error('D1 takes no binary values here')
+  if (v instanceof Uint8Array) return Buffer.from(v).toString('hex') // read back with unhex(), see dialect
   return v
 }
 
@@ -132,7 +134,11 @@ export async function openD1(url: string, readOnly: boolean, fetcher?: typeof fe
 
 /** D1 has one schema, main. Every request is independent, so a session is just the client. */
 class D1Engine implements SqlEngine {
-  readonly dialect = dialects.sqlite
+  /** Parameters travel as JSON, which has no bytes. */
+  readonly dialect = {
+    ...dialects.sqlite,
+    param: (_n: number, v?: SqlArg) => (v instanceof Uint8Array ? 'unhex(?)' : '?'),
+  }
   readonly syntax = { sqlite: true }
   readonly pool: Queryer
 
@@ -142,6 +148,11 @@ class D1Engine implements SqlEngine {
 
   split(script: string): string[] {
     return splitSQL(script, this.syntax)
+  }
+
+  /** A BLOB column may hold text too, so only 0x hex means bytes. */
+  arg(type: string, text: string): SqlArg {
+    return binaryArg(type.replace(/\(.*/, '').trim(), text) ?? text
   }
 
   /** D1 has no read-only mode, and SQLite takes "with x as (...) delete from t". */
@@ -221,6 +232,7 @@ class D1Engine implements SqlEngine {
       isTable: row[1] === 'table',
       object: qt(real),
       cols: await queryStrings(q, `select name from pragma_table_info(?, 'main') order by cid`, [real]),
+      types: await columnTypes(q, `select name, type from pragma_table_info(?, 'main')`, [real]),
       pk: await queryStrings(q, `select name from pragma_table_info(?, 'main') where pk > 0 order by pk`, [real]),
     }
   }

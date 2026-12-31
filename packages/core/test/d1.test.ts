@@ -116,6 +116,22 @@ describe('D1 driver', () => {
     ).toEqual(['kasir kopi', 'nikah', 'agent'])
   })
 
+  it('saves hex in a blob column as bytes', async () => {
+    db.exec("create table files (id blob primary key, data blob, t text); insert into files values (x'0102', null, '')")
+    await apply(d, {
+      object: '"files"',
+      ops: [
+        { op: 'update', key: { id: '0x0102' }, values: { data: '0xDEADBEEF', t: '0xAB' } },
+        { op: 'insert', values: { id: '0xFF', data: 'plain text' } },
+      ],
+    })
+    const rows = db.prepare('select hex(id) i, hex(data) h, typeof(data) y, t from files order by 1').all()
+    expect(rows.map((x) => ({ ...x }))).toEqual([
+      { i: '0102', h: 'DEADBEEF', y: 'blob', t: '0xAB' },
+      { i: 'FF', h: Buffer.from('plain text').toString('hex').toUpperCase(), y: 'text', t: null },
+    ])
+  })
+
   it('saves nothing when an edit matches no row', async () => {
     const edits = {
       object: '"ideas"',

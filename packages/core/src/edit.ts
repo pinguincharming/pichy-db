@@ -11,8 +11,8 @@ import type { Cell, Changes, Column, EditInfo, EditOp } from './types.ts'
 /** What differs between SQL databases when writing edits. */
 export type SqlDialect = {
   quote: (ident: string) => string
-  /** Placeholder for parameter n, starting at 1. */
-  param: (n: number) => string
+  /** Placeholder for parameter n, starting at 1, which will hold value. */
+  param: (n: number, value?: SqlArg) => string
 }
 
 const quoteWith = (open: string, close: string) => (s: string) => open + s.replaceAll(close, close + close) + close
@@ -43,7 +43,7 @@ export function buildEdit<T extends SqlArg = Cell>(
   const args: (T | null)[] = []
   const next = (v: T | null) => {
     args.push(v)
-    return d.param(args.length)
+    return d.param(args.length, v)
   }
   const where = () => {
     const keys = sorted(op.key)
