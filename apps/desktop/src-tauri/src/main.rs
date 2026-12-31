@@ -3,7 +3,10 @@
 // itself means databases behind a VPN are reachable.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Mutex;
+use tauri::webview::{DownloadEvent, WebviewWindowBuilder};
 use tauri::{AppHandle, Manager, RunEvent, Url};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
@@ -123,12 +126,47 @@ fn js_string(text: &str) -> String {
     out
 }
 
+/// Opens the window and says how each download ended. A dump that breaks off halfway leaves a file in the Downloads
+/// folder that looks like a good backup.
+fn open_window(app: &tauri::App) -> tauri::Result<()> {
+    // The Mac does not say where a download went when it ends, so keep the place from when it started.
+    let saving: Mutex<HashMap<String, PathBuf>> = Mutex::default();
+    let handle = app.handle().clone();
+    WebviewWindowBuilder::from_config(app.handle(), &app.config().app.windows[0])?
+        .on_download(move |_, event| {
+            match event {
+                DownloadEvent::Requested { url, destination } => {
+                    saving.lock().unwrap().insert(url.to_string(), destination.clone());
+                }
+                DownloadEvent::Finished { url, path, success } => {
+                    let started = saving.lock().unwrap().remove(url.as_str());
+                    let (title, text) = download_message(path.or(started), success);
+                    handle.dialog().message(text).title(title).show(|_| {});
+                }
+                _ => {}
+            }
+            true
+        })
+        .build()?;
+    Ok(())
+}
+
+fn download_message(path: Option<PathBuf>, success: bool) -> (&'static str, String) {
+    let file = path.map(|p| p.display().to_string()).unwrap_or("the file".into());
+    if success {
+        ("Download finished", format!("Saved {file}"))
+    } else {
+        ("Download failed", format!("{file} is not complete. Do not use it as a backup, and try again."))
+    }
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
+            open_window(app)?;
             tauri::async_runtime::spawn(check_for_update(app.handle().clone()));
             let script = app.path().resource_dir()?.join("server").join("pichy-db.js");
             let (mut events, child) = app
@@ -193,12 +231,21 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::server_url;
+    use super::{download_message, server_url};
 
     #[test]
     fn reads_the_link_the_server_prints() {
         let line = "Pichy DB 0.8.0 running at http://127.0.0.1:7791/#code=aB3_-x (Ctrl+C to stop)\n";
         assert_eq!(server_url(line).unwrap().as_str(), "http://127.0.0.1:7791/#code=aB3_-x");
         assert!(server_url("Error: no port").is_none());
+    }
+
+    #[test]
+    fn says_when_a_download_is_not_complete() {
+        let (_, saved) = download_message(Some("/tmp/app.dump".into()), true);
+        assert_eq!(saved, "Saved /tmp/app.dump");
+        let (title, failed) = download_message(None, false);
+        assert_eq!(title, "Download failed");
+        assert!(failed.contains("not complete"));
     }
 }
