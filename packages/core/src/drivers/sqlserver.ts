@@ -10,8 +10,8 @@ import {
   type Queryer,
   queryResult,
   queryStrings,
-  type Rows,
   type Session,
+  type SessionRows,
   SqlDB,
   type SqlEngine,
   sqlText,
@@ -342,7 +342,7 @@ class SQLServerEngine implements SqlEngine {
         // Stopping a procedure or a script that writes would leave it half done.
         const toTheEnd = batchWrites(stmt) || firstKeyword(stmt, this.syntax).startsWith('sp_')
         const read = () =>
-          new Promise<Rows & { truncated: boolean }>((resolve, reject) => {
+          new Promise<SessionRows>((resolve, reject) => {
             const r = request(parent)
             r.stream = true
             const off = cancelOn(r, signal)
@@ -372,7 +372,7 @@ class SQLServerEngine implements SqlEngine {
               off()
               const canceledByUs = truncated && (failed as { code?: string } | undefined)?.code === 'ECANCEL'
               if (failed && !canceledByUs) reject(failed)
-              else resolve({ columns: columnsOf(meta), rows, truncated, rounded: roundedIn(meta, rows) })
+              else resolve({ columns: columnsOf(meta), rows, truncated, rounded: roundedIn(meta, rows), sets })
             })
             r.batch(stmt)
           })

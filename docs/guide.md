@@ -162,6 +162,9 @@ The dialog flags partial results. Connection history remains separate.
 
 The **Limit** selector defaults to 500 rows. For comparisons, the separate run preview limits above also apply.
 
+On SQL Server each statement of a script runs and reports by itself. From the first `declare` on, the rest of the script
+up to `GO` runs as one batch, so its variables work, and only the first result of that batch is shown.
+
 ### Editing data
 
 A result is editable when its rows come from one table and include the table's primary key (for MongoDB: documents

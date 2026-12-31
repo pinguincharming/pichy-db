@@ -741,6 +741,27 @@ describe.skipIf(process.env.SKIP_SQLSERVER === '1')('sqlserver only', () => {
     }
   })
 
+  it('runs a script with variables as one batch', async () => {
+    await must('create table vars (id int primary key, n int); insert into vars values (1, 1), (2, 2), (3, 3)')
+    const res = await must(`select count(*) from vars;
+      declare @id int = 2;
+      delete from vars where id = @id;
+      update vars set n = 0;`)
+    expect(res).toHaveLength(2)
+    expect(res[0]?.rows).toEqual([['3']])
+    expect(res[1]?.message).toBe('ran as one batch')
+    expect((await must('select id, n from vars'))[0]?.rows).toEqual([
+      ['1', '0'],
+      ['3', '0'],
+    ])
+    const read = (await must('declare @id int = 1; select id, n from vars where id = @id; select 5 as five'))[0]
+    expect(read?.rows).toEqual([['1', '0']])
+    expect(read?.warning).toBe('this gave 2 results, only the first is shown')
+    const cut = (await must('declare @n int = 1; select a.* from sys.all_columns a, sys.all_columns b', d, 5))[0]
+    expect(cut).toMatchObject({ truncated: true })
+    expect(cut?.rows).toHaveLength(5)
+  })
+
   it('creates a procedure with its whole body and runs none of it', async () => {
     await must('create table logs (id int); insert into logs values (1), (2), (3)')
     await must(`create procedure purge as

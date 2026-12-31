@@ -67,7 +67,8 @@ export function splitSQL(script: string, o: SplitOptions = {}): string[] {
       if (span.kind !== 'comment') hasCode = true
     } else if (s[i] === ';') {
       // SQL Server takes everything after "create procedure" as its body, up to the end of the batch.
-      if (o.brackets && startsModule(s.slice(start, i).join(''))) break
+      // A variable lives until the end of its batch too, so the rest has to go with its "declare".
+      if (o.brackets && keepsRest(s.slice(start, i).join(''))) break
       flush(i)
     } else if (!isSpace(s[i])) {
       hasCode = true
@@ -77,14 +78,13 @@ export function splitSQL(script: string, o: SplitOptions = {}): string[] {
   return out
 }
 
-/** Whether a T-SQL statement creates or alters something with a body of several statements. */
-function startsModule(stmt: string): boolean {
-  const words: string[] = []
-  for (const t of sqlTokens(stmt, { brackets: true })) {
-    words.push(t.kind === 'word' ? t.text : '')
-    if (words.length === 4) break
-  }
-  return /^(?:create|alter|create or alter) (?:proc|procedure|function|trigger)\b/.test(words.join(' '))
+/** Whether a T-SQL statement declares a variable, or creates or alters something with a body of several statements. */
+function keepsRest(stmt: string): boolean {
+  const words = [...sqlTokens(stmt, { brackets: true })].map((t) => (t.kind === 'word' ? t.text : ''))
+  const start = words.slice(0, 4).join(' ')
+  return (
+    words.includes('declare') || /^(?:create|alter|create or alter) (?:proc|procedure|function|trigger)\b/.test(start)
+  )
 }
 
 export type SqlToken = { kind: 'word' | 'name' | 'string' | 'number' | 'mark'; text: string }

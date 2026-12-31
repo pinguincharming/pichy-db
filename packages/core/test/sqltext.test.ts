@@ -62,6 +62,18 @@ describe('splitSQL', () => {
     expect(splitSQL('create function f() returns int return 1; select 1')).toHaveLength(2)
   })
 
+  it('keeps a T-SQL variable with the statements that use it', () => {
+    const script = 'declare @id int = 5;\ndelete from t where id = @id;\nselect @id'
+    expect(splitTSQL(`select 1; select 2;\n${script}\nGO\nselect 3; select 4`)).toEqual([
+      'select 1',
+      'select 2',
+      script,
+      'select 3',
+      'select 4',
+    ])
+    expect(splitTSQL("select 'declare'; select [declare]; select 1 -- declare\n; select 2")).toHaveLength(4)
+  })
+
   it('follows the rules of each database for comments and quotes', () => {
     // SQLite and MySQL end a comment at the first */, Postgres and SQL Server count the nested ones.
     const nested = '/* /* */ select 1; -- */\nselect 2'

@@ -43,6 +43,9 @@ export interface Tx extends Queryer {
   exec(sql: string, args: SqlArg[]): Promise<number>
 }
 
+/** sets is how many results the statement gave, where the driver can tell. */
+export type SessionRows = Rows & { truncated: boolean; sets?: number }
+
 /** One dedicated connection, so session state carries from one statement to the next. */
 export interface Session extends Queryer {
   /**
@@ -51,7 +54,7 @@ export interface Session extends Queryer {
    * unless that would cut off a procedure or a write.
    * An aborted signal cancels the statement.
    */
-  rows(stmt: string, limit: number, signal?: AbortSignal): Promise<Rows & { truncated: boolean }>
+  rows(stmt: string, limit: number, signal?: AbortSignal): Promise<SessionRows>
   /** Runs a statement that returns no rows and gives the number of rows it changed. */
   exec(stmt: string, signal?: AbortSignal): Promise<number>
   /** Whether a transaction is still open, which release() undoes. Only set where the driver can tell. */
@@ -119,6 +122,7 @@ export const rowKeywords = [
   'checksum',
   'optimize',
   'repair',
+  'declare',
 ]
 
 /**
@@ -204,10 +208,14 @@ export class SqlDB implements Driver {
         r.rows = got.rows
         r.truncated = got.truncated
         r.message = `${r.rows.length} rows`
+        // SQL Server counts rows read into a variable as affected, so there is no number to show here.
+        if (kw === 'declare' && !r.columns.length) r.message = 'ran as one batch'
+        if ((got.sets ?? 0) > 1) r.warning = `this gave ${got.sets} results, only the first is shown`
         const rounded = got.rounded ?? []
         if (rounded.length) {
           const names = rounded.map((i) => r.columns[i]?.name).join(', ')
-          r.warning = `numbers with ≈ are rounded (${names}), cast them to text to see every digit`
+          const note = `numbers with ≈ are rounded (${names}), cast them to text to see every digit`
+          r.warning = r.warning ? `${r.warning}; ${note}` : note
         }
         await this.markEditable(session, stmt, r, rounded)
       } else {
