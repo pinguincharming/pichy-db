@@ -612,6 +612,14 @@ it('batchWrites', () => {
   expect(batchWrites('merge t using s on t.a = s.a when matched then delete;')).toBe(true)
   expect(batchWrites('select a from t disable trigger x on t')).toBe(true)
   expect(batchWrites("select '; delete from t', [drop] from t /* create */")).toBe(false)
+  // T-SQL reads each of these numbers to its end, and then the word.
+  for (const n of ['0e', '1.e', '.5e+', '$1', '$1.5', '$.', '0x', '1e5']) {
+    expect(batchWrites(`select ${n}insert into t values (1)`), n).toBe(true)
+  }
+  expect(batchWrites('select $action, a$delete, $1e from t')).toBe(false)
+  expect(batchWrites("select * from openquery(srv, 'delete from t')")).toBe(true)
+  expect(batchWrites("select * from openquery(srv, 'select * from openquery(b, ''drop table t'')')")).toBe(true)
+  expect(batchWrites("select * from openquery(srv, 'select [update] from t')")).toBe(false)
 })
 
 describe.skipIf(process.env.SKIP_SQLSERVER === '1')('sqlserver only', () => {
@@ -688,6 +696,8 @@ describe.skipIf(process.env.SKIP_SQLSERVER === '1')('sqlserver only', () => {
         'select * into people_copy from people',
         'select 1delete from people',
         'select 1 begin tran commit',
+        'select 0ecommit select 0edelete from people',
+        'select $1commit select $1delete from people',
         "select 1 exec('delete from people')",
       ]) {
         expect((await ro.query('', q, 0)).at(-1)?.error, q).toBe('this connection is read-only')

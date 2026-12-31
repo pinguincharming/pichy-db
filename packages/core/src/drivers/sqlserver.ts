@@ -221,7 +221,10 @@ const writeWords = new Set(
 /** Whether a batch holds more than reads. "merge join" is a hint, and "into #t" only fills a temp table. */
 export function batchWrites(stmt: string): boolean {
   const tokens = [...sqlTokens(stmt, { brackets: true })]
+  // These run a string on another server, where nothing is rolled back.
+  const remote = tokens.some((t) => t.kind === 'word' && ['openquery', 'openrowset'].includes(t.text))
   return tokens.some((t, i) => {
+    if (remote && /^['"]/.test(t.text)) return batchWrites(t.text.slice(1, -1).replaceAll("''", "'"))
     if (t.kind !== 'word' || !writeWords.has(t.text)) return false
     const next = tokens[i + 1]
     if (t.text === 'merge') return next?.text !== 'join' && next?.text !== 'union'

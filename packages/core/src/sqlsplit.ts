@@ -103,9 +103,10 @@ export function* sqlTokens(stmt: string, o: SplitOptions = {}): Generator<SqlTok
     if (span) {
       if (span.kind !== 'comment') yield { kind: span.kind, text: s.slice(i, span.end + 1).join('') }
       i = span.end
-    } else if (/\d/.test(c)) {
-      // T-SQL reads "1update" as 1 and update, so a number ends where it stops being one.
-      const text = /^(?:0x[\da-f]*|\d+(?:\.\d*)?(?:e[+-]?\d+)?)/i.exec(s.slice(i, i + 100).join(''))?.[0] ?? c
+    } else if (/\d/.test(c) || (o.brackets && c === '$' && /[\d.]/.test(s[i + 1] ?? ''))) {
+      // T-SQL reads "1update" as 1 and update, so a number ends where it stops being one. It takes "0e" and "$1" too.
+      const number = /^(?:0x[\da-f]*|\$[\d.]+|\d+(?:\.\d*)?(?:e[+-]?\d*)?)/i
+      const text = number.exec(s.slice(i, i + 100).join(''))?.[0] ?? c
       yield { kind: 'number', text }
       i += text.length - 1
     } else if (isWord(c)) {
