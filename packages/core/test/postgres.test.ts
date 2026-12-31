@@ -65,6 +65,19 @@ describe('postgres', () => {
     expect(r?.rows).toEqual([['eve']])
   })
 
+  it('runs what a cursor cannot hold inside a transaction too', async () => {
+    const res = await must(`begin; savepoint mine;
+      with x as (insert into t.nokey values (7) returning a) select * from x;
+      select a into t.picked from t.nokey; select * from t.picked; release mine; commit; select count(*) from t.picked`)
+    expect(res[2]?.rows).toEqual([['7']])
+    expect(res[4]?.rows).toEqual([['7']])
+    expect(res.at(-1)?.rows).toEqual([['1']])
+    const bad = await pg.query('', 'begin; select nope; select 1', 10)
+    expect(bad).toHaveLength(2)
+    expect(bad[1]?.error).toMatch(/column "nope" does not exist/)
+    await must('delete from t.nokey; drop table t.picked')
+  })
+
   it('stops at the first error', async () => {
     const res = await pg.query('', 'select 1; select nope; select 2', 10)
     expect(res).toHaveLength(2)

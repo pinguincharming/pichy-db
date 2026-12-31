@@ -345,18 +345,19 @@ class Postgres implements Driver {
   private async withCursor(client: Tracked, stmt: string, limit: number): Promise<{ rows: Rows; reads: boolean }> {
     const inTx = client.txStatus !== 'I'
     if (!inTx) await client.query('begin')
-    else if (this.readOnly) await client.query('savepoint pichy_read')
+    else await client.query('savepoint pichy_read')
     try {
       await this.read(client, `declare ${cursorName} no scroll cursor for ${stmt}`)
-    } catch (e) {
-      if (inTx && !this.readOnly) throw e
+    } catch {
       await client.query(inTx ? 'rollback to savepoint pichy_read' : 'rollback')
-      return { rows: await this.read(client, stmt), reads: false }
+      const rows = await this.read(client, stmt)
+      if (inTx) await client.query('release savepoint pichy_read')
+      return { rows, reads: false }
     }
     const fetch = limit > 0 ? `fetch forward ${limit + 1} from ${cursorName}` : `fetch all from ${cursorName}`
     try {
       const rows = await this.read(client, fetch)
-      if (inTx) await client.query(`close ${cursorName}`)
+      if (inTx) await client.query(`close ${cursorName}; release savepoint pichy_read`)
       else await client.query('commit')
       return { rows, reads: true }
     } catch (e) {
