@@ -350,6 +350,22 @@ for (const c of cases) {
       expect(res.at(-1)?.rows).toEqual([['1']])
     })
 
+    it.skipIf(!['mysql', 'mariadb'].includes(c.name))('runs the comments of a mysqldump that hold code', async () => {
+      const res = await must(`/*!40014 SET @OLD_FK=@@FOREIGN_KEY_CHECKS, FOREIGN_KEY_CHECKS=0 */;
+        /*!50001 CREATE VIEW dumped_v AS SELECT id FROM slimdb_items */;
+        /*!99999 for a server that does not exist yet */; /*M!999999\\- enable the sandbox mode */;
+        select @@foreign_key_checks, count(*) from dumped_v;
+        /*!50001 DROP VIEW dumped_v */`)
+      expect(res[4]?.rows).toEqual([['0', '3']])
+      const ro = await c.open(url, true)
+      try {
+        const [r] = await ro.query('', '/*!50001 DROP VIEW slimdb_v */', 0)
+        expect(r?.error).toBe('this connection is read-only')
+      } finally {
+        await ro.close()
+      }
+    })
+
     it('stops reading a huge result at the limit and keeps the session', async () => {
       const start = Date.now()
       const res = await must(`${c.huge}; select 1`, 5)

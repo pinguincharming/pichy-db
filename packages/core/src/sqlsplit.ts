@@ -46,7 +46,8 @@ function spanAt(s: string[], i: number, o: SplitOptions): { kind: 'comment' | 's
 /**
  * Splits a script on top-level semicolons. Semicolons inside quotes, quoted
  * identifiers, dollar-quoted bodies and comments are skipped. Statements that
- * hold only comments or whitespace are dropped.
+ * hold only comments or whitespace are dropped, but not the /*! comments that
+ * MySQL runs as code: a mysqldump file is full of them.
  */
 export function splitSQL(script: string, o: SplitOptions = {}): string[] {
   const s = [...script]
@@ -63,8 +64,8 @@ export function splitSQL(script: string, o: SplitOptions = {}): string[] {
   for (let i = 0; i < s.length; i++) {
     const span = spanAt(s, i, o)
     if (span) {
+      if (span.kind !== 'comment' || (o.mysql && isHiddenCode(s, i))) hasCode = true
       i = span.end
-      if (span.kind !== 'comment') hasCode = true
     } else if (s[i] === ';') {
       // SQL Server takes everything after "create procedure" as its body, up to the end of the batch.
       // A variable lives until the end of its batch too, so the rest has to go with its "declare".
@@ -179,6 +180,9 @@ export function firstKeyword(stmt: string, o: SplitOptions = {}): string {
   return ''
 }
 
+/** Whether the comment at i is one that MySQL (/*!) or MariaDB (/*M!) runs as code. */
+const isHiddenCode = (s: string[], i: number) => /^\/\*M?!/i.test(s.slice(i, i + 4).join(''))
+
 /**
  * Whether a MySQL statement starts with a comment that MySQL runs as code, such as
  * /*!80000 delete from t where id in *\/ (select 1). Its first word is then not what the server sees.
@@ -189,7 +193,7 @@ export function startsWithHiddenCode(stmt: string): boolean {
     if (isSpace(s[i]) || s[i] === '(') continue
     const span = spanAt(s, i, { mysql: true })
     if (span?.kind !== 'comment') return false
-    if (/^\/\*M?!/i.test(s.slice(i, i + 4).join(''))) return true
+    if (isHiddenCode(s, i)) return true
     i = span.end
   }
   return false

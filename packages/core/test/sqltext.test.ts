@@ -42,6 +42,11 @@ describe('splitSQL', () => {
     const my = splitSQL('select `a;b`, \'it\\\'s; x\', "q\\";" from t # ; comment\n; select 2', { mysql: true })
     expect(my).toHaveLength(2)
     expect(my[1]).toBe('select 2')
+    expect(splitSQL("/*!40014 set @a = ';' */; /* note */; /*M!100100 set @b = 1 */;", { mysql: true })).toEqual([
+      "/*!40014 set @a = ';' */",
+      '/*M!100100 set @b = 1 */',
+    ])
+    expect(splitSQL('/*!40014 x */; select 1')).toEqual(['select 1'])
     expect(splitSQL('select [a;b] from [t]]x;]; select 2', { brackets: true })).toEqual([
       'select [a;b] from [t]]x;]',
       'select 2',
