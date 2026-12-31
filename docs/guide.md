@@ -150,7 +150,7 @@ The dialog flags partial results. Connection history remains separate.
 | Ctrl/Cmd + 0              | Reset app zoom                                                                           |
 | Ctrl/Cmd + R              | Reload the workspace. Query text and saved runs survive the reload.                      |
 | Ctrl/Cmd + K              | Find a query, connection, loaded table or command                                        |
-| Ctrl/Cmd + Enter          | Run the selection, or the block around the cursor (blocks are separated by a blank line) |
+| Ctrl/Cmd + Enter          | Run the selection, or the block at the cursor or right above it (blank lines split them) |
 | Ctrl/Cmd + Shift + Enter  | Run the whole editor                                                                     |
 | Tab                       | Accept the highlighted suggestion                                                        |
 | Ctrl + Space              | Show suggestions                                                                         |

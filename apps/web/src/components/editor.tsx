@@ -16,6 +16,7 @@ import { tags as t } from '@lezer/highlight'
 import { useEffect, useRef } from 'react'
 import type { Conn } from '@/lib/api'
 import { completionSource } from '@/lib/complete'
+import { blockAt, EditorStates } from '@/lib/editor-text'
 import { activeTab, updateTab, useApp } from '@/lib/state'
 
 /** The one editor on the page, so the toolbar and the tree can read and change it. */
@@ -27,13 +28,7 @@ export function currentText(): string {
   if (!view) return ''
   const { from, to } = view.state.selection.main
   const doc = view.state.doc.toString()
-  if (to > from) return doc.slice(from, to)
-  const before = doc.slice(0, from)
-  const startMatch = [...before.matchAll(/\n[ \t]*\n/g)].pop()
-  const start = startMatch ? (startMatch.index ?? 0) + startMatch[0].length : 0
-  const endMatch = doc.slice(from).match(/\n[ \t]*\n/)
-  const end = endMatch ? from + (endMatch.index ?? 0) : doc.length
-  return doc.slice(start, end)
+  return to > from ? doc.slice(from, to) : blockAt(doc, from)
 }
 
 export function wholeText(): string {
@@ -128,6 +123,10 @@ function language(kind: Conn['kind'] | undefined) {
 export function QueryEditor({ onRun }: { onRun: (mode: 'block' | 'all') => void }) {
   const host = useRef<HTMLDivElement>(null)
   const lang = useRef(new Compartment())
+  const states = useRef(new EditorStates())
+  const newState = useRef((doc: string) => EditorState.create({ doc }))
+  /** The query on the screen. */
+  const shown = useRef<string | undefined>(undefined)
   const runRef = useRef(onRun)
   runRef.current = onRun
   const tab = useApp((s) => s.tabs.find((x) => x.id === s.active))
@@ -138,10 +137,9 @@ export function QueryEditor({ onRun }: { onRun: (mode: 'block' | 'all') => void 
   useEffect(() => {
     if (!host.current) return
     let saveTimer: ReturnType<typeof setTimeout> | undefined
-    const view = new EditorView({
-      parent: host.current,
-      state: EditorState.create({
-        doc: '',
+    newState.current = (doc) =>
+      EditorState.create({
+        doc,
         extensions: [
           lineNumbers(),
           history(),
@@ -185,8 +183,8 @@ export function QueryEditor({ onRun }: { onRun: (mode: 'block' | 'all') => void 
             }, 300)
           }),
         ],
-      }),
-    })
+      })
+    const view = new EditorView({ parent: host.current, state: newState.current('') })
     editor.view = view
     return () => {
       clearTimeout(saveTimer)
@@ -194,21 +192,23 @@ export function QueryEditor({ onRun }: { onRun: (mode: 'block' | 'all') => void 
       if (t) updateTab(t.id, { text: view.state.doc.toString() })
       view.destroy()
       editor.view = undefined
+      shown.current = undefined
     }
   }, [])
 
-  // A different tab: keep the old tab's text, then load the new one's text and language.
-  const shown = useRef<string | undefined>(undefined)
+  // A different tab: keep the old tab's text and undo steps, then load the new one's and its language.
   useEffect(() => {
     const view = editor.view
     if (!view) return
-    if (shown.current && shown.current !== tabId && useApp.getState().tabs.some((x) => x.id === shown.current)) {
-      updateTab(shown.current, { text: view.state.doc.toString() })
-    }
-    shown.current = tabId
-    const text = tabId ? (activeTab()?.text ?? '') : ''
-    if (view.state.doc.toString() !== text) {
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text }, selection: { anchor: 0 } })
+    if (!tabId || shown.current !== tabId) {
+      const { tabs } = useApp.getState()
+      if (shown.current && tabs.some((x) => x.id === shown.current)) {
+        updateTab(shown.current, { text: view.state.doc.toString() })
+        states.current.keep(shown.current, view.state)
+      }
+      states.current.prune(tabs.map((x) => x.id))
+      view.setState(states.current.open(tabId, tabId ? (activeTab()?.text ?? '') : '', newState.current))
+      shown.current = tabId
     }
     view.dispatch({ effects: lang.current.reconfigure(language(kind)) })
     view.contentDOM.setAttribute('contenteditable', tabId ? 'true' : 'false')
